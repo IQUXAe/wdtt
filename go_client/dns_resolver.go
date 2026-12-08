@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-var dnsProbeHost = "login.vk.ru"
+var dnsProbeHost = "u.myteam.vmailru.net"
 
 // Keep Android's resolver before setupGlobalResolver optionally replaces the
 // process-wide resolver with a direct DNS route optimized for VK. Some public
@@ -118,10 +118,10 @@ func probeSystemDNS(ctx context.Context, resolver *net.Resolver, timeout time.Du
 }
 
 func fixedDNSResolver(route dnsRoute) *net.Resolver {
-	dialer := externalDialer(net.Dialer{
+	dialer := &net.Dialer{
 		Timeout:   1200 * time.Millisecond,
 		KeepAlive: 30 * time.Second,
-	})
+	}
 	if route.Network == "tcp" {
 		dialer.Timeout = 1500 * time.Millisecond
 	}

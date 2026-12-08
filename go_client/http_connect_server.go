@@ -13,10 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
-
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 const httpConnectMaxHeaderBytes = 16 * 1024
@@ -27,74 +24,6 @@ type httpConnectServer struct {
 	authEnabled bool
 	username    string
 	password    string
-}
-
-func runHTTPConnectServer(
-	ctx context.Context,
-	listenAddress string,
-	tunnelNetwork *netstack.Net,
-	authEnabled bool,
-	username string,
-	password string,
-	allowedCIDR string,
-	onReady func(string),
-) error {
-	serverCtx, cancelServer := context.WithCancel(ctx)
-	defer cancelServer()
-	validatedAddress, access, err := validateProxyListenAddress(listenAddress, allowedCIDR, authEnabled)
-	if err != nil {
-		return err
-	}
-	if authEnabled && (username == "" || password == "" || len(username) > 255 || len(password) > 255) {
-		return fmt.Errorf("для HTTP-аутентификации нужны логин и пароль длиной до 255 байт")
-	}
-	listener, err := net.Listen("tcp4", validatedAddress)
-	if err != nil {
-		return fmt.Errorf("HTTP CONNECT не смог занять %s: %w", validatedAddress, err)
-	}
-	defer listener.Close()
-	server := &httpConnectServer{
-		dialer:      netstackSocksDialer{network: tunnelNetwork},
-		access:      access,
-		authEnabled: authEnabled,
-		username:    username,
-		password:    password,
-	}
-	go func() {
-		<-serverCtx.Done()
-		_ = listener.Close()
-	}()
-	if onReady != nil {
-		onReady(listener.Addr().String())
-	}
-
-	var clients sync.WaitGroup
-	clientSlots := make(chan struct{}, 64)
-	defer clients.Wait()
-	for {
-		client, acceptErr := listener.Accept()
-		if acceptErr != nil {
-			if ctx.Err() != nil || errors.Is(acceptErr, net.ErrClosed) {
-				return nil
-			}
-			return fmt.Errorf("приём HTTP-клиента: %w", acceptErr)
-		}
-		select {
-		case clientSlots <- struct{}{}:
-		default:
-			_ = client.Close()
-			continue
-		}
-		clients.Add(1)
-		go func() {
-			defer clients.Done()
-			defer func() { <-clientSlots }()
-			defer client.Close()
-			stopClosingClient := context.AfterFunc(serverCtx, func() { _ = client.Close() })
-			defer stopClosingClient()
-			_ = server.serveClient(serverCtx, client)
-		}()
-	}
 }
 
 func (server *httpConnectServer) serveClient(ctx context.Context, client net.Conn) error {

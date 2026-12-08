@@ -1,4 +1,4 @@
-module wg-turn-client
+module wg-turn-server
 
 go 1.26.0
 

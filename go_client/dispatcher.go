@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"wdtt.local/proto"
 )
 
 const (
@@ -67,7 +69,7 @@ const (
 type WorkerSlot struct {
 	// Immutable transport family of this authenticated worker, never an endpoint.
 	pathKind  string
-	queue     *transportQueue
+	queue     *proto.TransportQueue
 	ID        int
 	SendCh    chan []byte
 	WakeCh    chan uint64
@@ -76,18 +78,34 @@ type WorkerSlot struct {
 	// Old servers consume keepalives without sending pongs. Learn support from
 	// an actual reply instead of inferring it from a version or transport mode.
 	KeepaliveReplySeen atomic.Bool
-	// A worker may stay registered while its UDP/DTLS socket is stale after
+	// A worker may stay registered while its UDP socket is stale after
 	// Android Doze. User packets must not use it until the current wake probe
 	// receives a response from the server, or its replacement gets a fresh config.
 	WakeVerifiedGeneration atomic.Uint64
 }
 
+func (w *WorkerSlot) offerData(p []byte) bool {
+	if w.queue != nil {
+		return w.queue.Offer(p)
+	}
+	select {
+	case w.SendCh <- p:
+		return true
+	default:
+		return false
+	}
+}
+
+type relayPacketIO interface {
+	ReadFrom([]byte) (int, net.Addr, error)
+	WriteTo([]byte, net.Addr) (int, error)
+}
+
 type Dispatcher struct {
 	trafficStatus  trafficStatusTracker
-	serverVersion  runtimeServerVersion
 	workerAttempt  atomic.Uint64
 	dispatchMu     sync.Mutex
-	downlinkOrder  transportOrder
+	downlinkOrder  proto.TransportOrder
 	localConn      relayPacketIO
 	clientAddr     atomic.Pointer[net.Addr]
 	workers        atomic.Pointer[[]*WorkerSlot]
@@ -130,7 +148,7 @@ func NewDispatcher(ctx context.Context, localConn relayPacketIO, stats *Stats, _
 	d.wg.Add(2)
 	go d.readLoop()
 	go d.writeLoop()
-	if transportMetricsEnabled {
+	if proto.MetricsEnabled.Load() {
 		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
@@ -141,7 +159,7 @@ func NewDispatcher(ctx context.Context, localConn relayPacketIO, stats *Stats, _
 				case <-d.ctx.Done():
 					return
 				case <-t.C:
-					d.downlinkOrder.report("client_downlink")
+					d.downlinkOrder.Report("client_downlink")
 				}
 			}
 		}()
@@ -152,7 +170,7 @@ func NewDispatcher(ctx context.Context, localConn relayPacketIO, stats *Stats, _
 func (d *Dispatcher) Shutdown() {
 	d.cancel()
 	d.wg.Wait()
-	d.downlinkOrder.report("client_downlink")
+	d.downlinkOrder.Report("client_downlink")
 }
 
 func (d *Dispatcher) Register(w *WorkerSlot) {
@@ -443,7 +461,7 @@ func (d *Dispatcher) writeLoop() {
 		case <-d.ctx.Done():
 			return
 		case pkt := <-d.ReturnCh:
-			d.downlinkOrder.observe(pkt)
+			d.downlinkOrder.Observe(pkt)
 			addrPtr := d.clientAddr.Load()
 			if addrPtr == nil {
 				putPktBuf(pkt)

@@ -24,14 +24,6 @@ type turnEndpoint struct {
 	LegacyUDP bool
 }
 
-func normalizeTURNURL(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	return raw
-}
-
 func parseTURNEndpoint(raw string) (turnEndpoint, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -165,7 +157,7 @@ func sessionTURNCandidatesWithPreference(
 }
 
 // sessionTURNCandidatesForAttempt rotates only the first TURN candidate after
-// a relay accepted Allocate but did not carry the following DTLS handshake.
+// a relay accepted Allocate but failed the subsequent control registration.
 // The initial attempt keeps the historical endpoint order unchanged.
 func sessionTURNCandidatesForAttempt(
 	rawURLs []string,

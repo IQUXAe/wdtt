@@ -167,12 +167,9 @@ func (config *wgQuickConfig) ipcRequest() string {
 	return request.String()
 }
 
-func startSocksWireGuard(rawConfig string, bind conn.Bind, counters ...*Stats) (*device.Device, *netstack.Net, error) {
+func startSocksWireGuard(rawConfig string, bind conn.Bind) (*device.Device, *netstack.Net, error) {
 	config, err := parseWgQuickConfig(rawConfig)
 	if err != nil {
-		return nil, nil, err
-	}
-	if err := validatePlatformWGEndpoint(config.endpoint); err != nil {
 		return nil, nil, err
 	}
 	tunDevice, tunnelNetwork, err := netstack.CreateNetTUN(config.addresses, config.dns, config.mtu)
@@ -180,7 +177,7 @@ func startSocksWireGuard(rawConfig string, bind conn.Bind, counters ...*Stats) (
 		return nil, nil, fmt.Errorf("создание userspace TUN: %w", err)
 	}
 	wgDevice := device.NewDevice(
-		countPlatformTraffic(tunDevice, counters),
+		tunDevice,
 		bind,
 		device.NewLogger(device.LogLevelError, "[WG-SOCKS] "),
 	)

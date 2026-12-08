@@ -4,223 +4,12 @@ import (
 	"context"
 	"errors"
 	"log"
-	"math/rand"
 	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
-
-const (
-	workersPerGroup              = 9
-	maxClientWorkers             = 108
-	defaultCycleSecs             = 36000
-	defaultWorkerRetryMin        = 5 * time.Second
-	defaultWorkerRetryMax        = 15 * time.Second
-	wrapHandshakeRetryMin        = 1 * time.Second
-	wrapHandshakeRetryMax        = 3 * time.Second
-	refreshedCredsRetryMin       = 500 * time.Millisecond
-	refreshedCredsRetrySlot      = 250 * time.Millisecond
-	refreshedCredsRetryJitterMax = 250 * time.Millisecond
-	turnCapacityRetrySlot        = 250 * time.Millisecond
-	// VK-реквизиты запрашиваются последовательно. Меньший интервал старта
-	// воркеров не должен превращать их в burst запросов к VK.
-	credentialRequestCooldown = 100 * time.Millisecond
-)
-
-// workerStartInterval задаёт темп для начального запуска воркеров группы.
-func workerStartInterval(turnStreamFirst bool) time.Duration {
-	if turnStreamFirst {
-		return 125 * time.Millisecond
-	}
-	return 150 * time.Millisecond
-}
-
-// startPacer распределяет первичные подключения всех групп по общей шкале
-// времени. Это позволяет готовить группы параллельно, не создавая всплеск из
-// десятков одновременных DTLS/TURN-handshake.
-type startPacer struct {
-	mu       sync.Mutex
-	next     time.Time
-	interval time.Duration
-}
-
-func newStartPacer(interval time.Duration) *startPacer {
-	if interval < 0 {
-		interval = 0
-	}
-	return &startPacer{interval: interval}
-}
-
-func (p *startPacer) reserve(now time.Time) time.Time {
-	if p == nil {
-		return now
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	scheduled := now
-	if p.next.After(scheduled) {
-		scheduled = p.next
-	}
-	p.next = scheduled.Add(p.interval)
-	return scheduled
-}
-
-func (p *startPacer) wait(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	scheduled := p.reserve(time.Now())
-	delay := time.Until(scheduled)
-	if delay <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return ctx.Err()
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-type credentialFetchResult struct {
-	user     string
-	pass     string
-	turnURLs []string
-	err      error
-}
-
-// credentialRequestGate оставляет только один активный запрос реквизитов.
-// Короткая пауза между запросами защищает VK-путь от стартового flood control,
-// при этом группы больше не ждут полного запуска предыдущих девяти воркеров.
-type credentialRequestGate struct {
-	token    chan struct{}
-	cooldown time.Duration
-}
-
-func newCredentialRequestGate(cooldown time.Duration) *credentialRequestGate {
-	if cooldown < 0 {
-		cooldown = 0
-	}
-	gate := &credentialRequestGate{
-		token:    make(chan struct{}, 1),
-		cooldown: cooldown,
-	}
-	gate.token <- struct{}{}
-	return gate
-}
-
-func (g *credentialRequestGate) fetch(
-	ctx context.Context,
-	request func() (string, string, []string, error),
-) credentialFetchResult {
-	if g == nil {
-		user, pass, turnURLs, err := request()
-		return credentialFetchResult{user: user, pass: pass, turnURLs: turnURLs, err: err}
-	}
-	select {
-	case <-g.token:
-	case <-ctx.Done():
-		return credentialFetchResult{err: ctx.Err()}
-	}
-	defer func() { g.token <- struct{}{} }()
-
-	user, pass, turnURLs, err := request()
-	if g.cooldown > 0 && ctx.Err() == nil {
-		timer := time.NewTimer(g.cooldown)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-		}
-	}
-	return credentialFetchResult{user: user, pass: pass, turnURLs: turnURLs, err: err}
-}
-
-type credentialRefreshResult uint8
-
-const (
-	credentialRefreshNone credentialRefreshResult = iota
-	credentialRefreshApplied
-	credentialRefreshSuperseded
-)
-
-type groupCredentialsState struct {
-	mu       sync.RWMutex
-	value    Credentials
-	revision uint64
-}
-
-func newGroupCredentialsState(value Credentials) *groupCredentialsState {
-	value.TurnURLs = cloneStringSlice(value.TurnURLs)
-	return &groupCredentialsState{value: value, revision: 1}
-}
-
-func (state *groupCredentialsState) snapshot() (Credentials, uint64) {
-	state.mu.RLock()
-	defer state.mu.RUnlock()
-	value := state.value
-	value.TurnURLs = cloneStringSlice(value.TurnURLs)
-	return value, state.revision
-}
-
-func (state *groupCredentialsState) isCurrent(revision uint64) bool {
-	state.mu.RLock()
-	defer state.mu.RUnlock()
-	return state.revision == revision
-}
-
-func (state *groupCredentialsState) replaceIfCurrent(revision uint64, value Credentials) bool {
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.revision != revision {
-		return false
-	}
-	value.TurnURLs = cloneStringSlice(value.TurnURLs)
-	state.value = value
-	state.revision++
-	return true
-}
-
-func workerRetryDelayBounds(err error) (time.Duration, time.Duration) {
-	if err != nil && strings.Contains(strings.ToUpper(err.Error()), "WRAP_AUTH_TIMEOUT") {
-		return wrapHandshakeRetryMin, wrapHandshakeRetryMax
-	}
-	return defaultWorkerRetryMin, defaultWorkerRetryMax
-}
-
-func workerRetryDelay(err error) time.Duration {
-	minDelay, maxDelay := workerRetryDelayBounds(err)
-	steps := int((maxDelay-minDelay)/time.Second) + 1
-	return minDelay + time.Duration(rand.Intn(steps))*time.Second
-}
-
-func workerRetryDelayAfterCredentialRefresh(err error, result credentialRefreshResult, workerIndex int) time.Duration {
-	if result != credentialRefreshApplied && result != credentialRefreshSuperseded {
-		return workerRetryDelay(err)
-	}
-	if workerIndex < 0 {
-		workerIndex = 0
-	}
-	slot := workerIndex % workersPerGroup
-	jitter := time.Duration(rand.Int63n(int64(refreshedCredsRetryJitterMax) + 1))
-	return refreshedCredsRetryMin + time.Duration(slot)*refreshedCredsRetrySlot + jitter
-}
-
-func shouldRotateTurnCandidateAfterSessionError(err error) bool {
-	if err == nil {
-		return false
-	}
-	return strings.Contains(strings.ToUpper(err.Error()), "WRAP_AUTH_TIMEOUT")
-}
 
 type workerPolicyRetryGate struct {
 	mu           sync.Mutex
@@ -239,27 +28,6 @@ func workerPolicyRetryDelay(round int) time.Duration {
 	return delay
 }
 
-// turnCapacityRetryDelay backs off retries after a TURN 486/508 response.
-// Unlike an authentication failure, this is an admission-control response
-// from a remote relay: immediately making all nine workers retry only keeps
-// that relay saturated and makes the next successful allocation less likely.
-// Keep the ceiling short so that a relay which frees capacity is discovered
-// promptly, while normal (non-capacity-limited) startup remains untouched.
-func turnCapacityRetryDelay(round int) time.Duration {
-	switch {
-	case round <= 1:
-		return 3 * time.Second
-	case round == 2:
-		return 6 * time.Second
-	case round == 3:
-		return 12 * time.Second
-	default:
-		return 20 * time.Second
-	}
-}
-
-// wait объединяет одновременные отказы всех воркеров в одно окно повтора.
-// Небольшой разброс не даёт девяти DTLS-handshake стартовать в одну миллисекунду.
 func (g *workerPolicyRetryGate) wait(ctx context.Context, workerID int) (bool, int, error) {
 	g.mu.Lock()
 	now := time.Now()
@@ -293,14 +61,23 @@ func (g *workerPolicyRetryGate) reset() {
 	g.mu.Unlock()
 }
 
-// turnCapacityRetryGate is deliberately per credential group. Different
-// groups may use different VK/TURN credentials, so one saturated relay must
-// not slow a healthy group with another hash. The slot offset keeps a retry
-// round from turning into nine simultaneous Allocate requests.
 type turnCapacityRetryGate struct {
 	mu           sync.Mutex
 	blockedUntil time.Time
 	round        int
+}
+
+func turnCapacityRetryDelay(round int) time.Duration {
+	switch {
+	case round <= 1:
+		return 3 * time.Second
+	case round == 2:
+		return 6 * time.Second
+	case round == 3:
+		return 12 * time.Second
+	default:
+		return 20 * time.Second
+	}
 }
 
 func (g *turnCapacityRetryGate) wait(ctx context.Context, workerID int) (bool, int, error) {
@@ -371,8 +148,7 @@ func (g *configFirstStartGate) release() {
 	})
 }
 
-// WorkerGroup:
-// Запускает 9 потоков с одними кредами. Ротации нет — работает до смерти воркеров.
+// WorkerGroup runs a group of workers sharing one set of TURN credentials.
 func WorkerGroup(
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -399,7 +175,6 @@ func WorkerGroup(
 	if !getConfig {
 		configSent = 1
 	}
-	// Doze-mode пауза
 	for atomic.LoadInt32(pauseFlag) != 0 {
 		if ctx.Err() != nil {
 			return
@@ -521,14 +296,12 @@ func WorkerGroup(
 
 	for i, wid := range workerIDs {
 		wg.Add(1)
-
 		go func(workerIndex, wid int) {
 			defer wg.Done()
 
 			if err := configStartGate.wait(ctx, getConfig && workerIndex == 0); err != nil {
 				return
 			}
-
 			if err := workerStarts.wait(ctx); err != nil {
 				return
 			}
@@ -582,12 +355,9 @@ func WorkerGroup(
 						return
 					}
 					if errors.Is(sessErr, errWorkerWakeReauthentication) {
-						// Wake verification of an old server reuses the same path
-						// and cached credentials; it is not a TURN/network failure.
 						continue
 					}
-					relayHandshakeFailed := shouldRotateTurnCandidateAfterSessionError(sessErr)
-					if relayHandshakeFailed {
+					if shouldRotateTurnCandidateAfterSessionError(sessErr) {
 						turnCandidateRetry++
 					}
 					if maxWorkers, limited := workerPolicyLimit(sessErr); limited {
@@ -646,10 +416,8 @@ func WorkerGroup(
 						turnCandidateRetry = 0
 					}
 
-					// Если ошибка STUN (credentials invalid), воркер не сможет переподключиться. Завершаем.
 					isStunDeath := strings.Contains(errStrLower, "error 29") ||
 						strings.Contains(errStrLower, "cannot create socket")
-
 					if isStunDeath {
 						log.Printf("[ВОРКЕР #%d] Невосстановимая TURN/STUN ошибка, завершение: %s", wid, errStr)
 						return
@@ -672,38 +440,4 @@ func WorkerGroup(
 
 	wg.Wait()
 	log.Printf("[ГРУППА #%d] Все воркеры группы завершились.", groupID)
-}
-
-func isTerminalGroupCredentialError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var teams *teamsFailure
-	if errors.As(err, &teams) {
-		return !teamsCanRetry(err)
-	}
-	return strings.Contains(strings.ToUpper(err.Error()), "FATAL_AUTH")
-}
-
-func groupCredentialRetryDelay() time.Duration {
-	return time.Duration(20+rand.Intn(21)) * time.Second
-}
-
-// TurnParams — конфигурация TURN
-type TurnParams struct {
-	Auto        *connectionPolicy
-	NoUDP       bool
-	Experiment  string
-	Host        string
-	Port        string
-	TLSFrontSNI string
-	Masque      *warpMasqueManager
-	WrapKey     []byte // Password-derived WRAP key (32 bytes), nil = disabled
-}
-
-// Credentials — учетные данные TURN
-type Credentials struct {
-	User     string
-	Pass     string
-	TurnURLs []string
 }

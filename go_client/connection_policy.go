@@ -5,41 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strings"
 	"sync"
 	"time"
 )
 
 // Connection selection is independent of the server's packet framing. A
 // candidate is accepted only after authenticated GETCONF and transport negotiation.
-// A valid config response proves both directions without requiring old servers
-// to implement a keepalive pong.
 // There is one discovery attempt for the entire client, not one per worker.
-const connectionAttemptBudget = 12
-const connectionVerifiedStartLimit = 3
-const connectionAttemptPause = 90 * time.Second
-const connectionScreenOffStartupWindow = 2 * time.Minute
-const connectionStartSpacing = 250 * time.Millisecond
-
-type connectionPath struct {
-	endpoint turnEndpoint
-	masque   warpMasqueProtocol
-	front    string
-}
-
-func (p connectionPath) kind() string {
-	if p.masque == warpMasqueHTTP2 {
-		return "h2"
-	}
-	if p.masque == warpMasqueHTTP3 {
-		return "h3"
-	}
-	if p.front != "" {
-		return "tls-front"
-	}
-	return string(p.endpoint.Transport)
-}
-func (p connectionPath) key() string { return p.endpoint.key() + "|" + p.kind() }
+const (
+	connectionAttemptBudget        = 12
+	connectionVerifiedStartLimit   = 3
+	connectionAttemptPause         = 90 * time.Second
+	connectionScreenOffStartupWindow = 2 * time.Minute
+	connectionStartSpacing         = 250 * time.Millisecond
+)
 
 type connectionPolicy struct {
 	mu                        sync.Mutex
@@ -60,19 +39,26 @@ type connectionPolicy struct {
 }
 
 func newConnectionPolicy(preferred string, noUDP bool) *connectionPolicy {
-	return &connectionPolicy{preferred: preferred, noUDP: noUDP, excluded: make(map[string]time.Time), changed: make(chan struct{}), probes: make(map[*connectionLease]struct{}), readyPaths: make(map[string]int), readyKinds: make(map[string]int)}
+	return &connectionPolicy{
+		preferred:  preferred,
+		noUDP:      noUDP,
+		excluded:   make(map[string]time.Time),
+		changed:    make(chan struct{}),
+		probes:     make(map[*connectionLease]struct{}),
+		readyPaths: make(map[string]int),
+		readyKinds: make(map[string]int),
+	}
 }
 
 func (a *connectionPolicy) configure(preferred string, noUDP bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	// Android may report a handover while flags/startup secrets are loading.
-	// The command-line hint belongs exclusively to the original network.
 	if a.epoch == 0 {
 		a.preferred = preferred
 	}
 	a.noUDP = noUDP
 }
+
 func (a *connectionPolicy) deferUDP(delay time.Duration) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -158,6 +144,7 @@ func (a *connectionPolicy) waitAvailable(ctx context.Context) error {
 		}
 	}
 }
+
 func (a *connectionPolicy) command(command string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -200,61 +187,6 @@ func (a *connectionPolicy) command(command string) {
 		a.cancelProbesLocked()
 	}
 	a.notifyLocked()
-}
-
-func connectionPaths(endpoints []turnEndpoint, tp *TurnParams, noUDP bool) []connectionPath {
-	paths := make([]connectionPath, 0, len(endpoints)*3)
-	for _, e := range endpoints {
-		if e.Transport == turnTransportUDP {
-			continue
-		}
-		paths = append(paths, connectionPath{endpoint: e})
-		if e.Transport == turnTransportTLS && tp.TLSFrontSNI != "" {
-			paths = append(paths, connectionPath{endpoint: e, front: tp.TLSFrontSNI})
-		}
-	}
-	if tp.Masque != nil {
-		for _, protocol := range []warpMasqueProtocol{warpMasqueHTTP2, warpMasqueHTTP3} {
-			if noUDP && protocol == warpMasqueHTTP3 {
-				continue
-			}
-			for _, e := range endpoints {
-				if e.Transport != turnTransportUDP {
-					paths = append(paths, connectionPath{endpoint: e, masque: protocol})
-				}
-			}
-		}
-	}
-	if !noUDP {
-		for _, e := range endpoints {
-			if e.Transport == turnTransportUDP {
-				paths = append(paths, connectionPath{endpoint: e})
-			}
-		}
-	}
-	// Interleave transport classes, so many dead addresses of one class do
-	// not consume the complete budget before another transport gets a chance.
-	var result []connectionPath
-	for round := 0; ; round++ {
-		added := false
-		for _, kind := range []string{"udp", "tls", "tls-front", "tcp", "h2", "h3"} {
-			n := 0
-			for _, p := range paths {
-				if p.kind() != kind {
-					continue
-				}
-				if n == round {
-					result = append(result, p)
-					added = true
-					break
-				}
-				n++
-			}
-		}
-		if !added {
-			return result
-		}
-	}
 }
 
 type connectionLease struct {
@@ -308,8 +240,8 @@ func (a *connectionPolicy) acquire(ctx context.Context, paths []connectionPath) 
 				break
 			}
 		}
-		// A new transport still has one discovery probe. Once a worker on
-		// this network has confirmed it, match the existing DTLS limit of 3.
+		// A new transport gets one discovery probe; once confirmed on this network,
+		// allow up to connectionVerifiedStartLimit parallel probes.
 		limit := 1
 		if index >= 0 && a.readyKinds[paths[index].kind()] > 0 {
 			limit = connectionVerifiedStartLimit
@@ -331,8 +263,6 @@ func (a *connectionPolicy) acquire(ctx context.Context, paths []connectionPath) 
 				return lease, nil
 			}
 		}
-		// One bounded retry round after cooldown; offline/sleep still wait for
-		// lifecycle notification and never spin or spend their attempt budget.
 		var wakeAt time.Time
 		if !a.blocked && !a.sleeping && a.paused {
 			wakeAt = a.pausedUntil
@@ -395,7 +325,6 @@ func (l *connectionLease) accept() bool {
 	if l.epoch == a.epoch {
 		a.readyPaths[l.path.key()]++
 		a.readyKinds[l.path.kind()]++
-		// A reserve worker does not disprove already working UDP workers.
 		if a.readyKinds["udp"] > 0 {
 			a.preferred = "udp"
 		} else {
@@ -408,8 +337,6 @@ func (l *connectionLease) accept() bool {
 		a.failures = 0
 		a.paused = false
 		a.pausedUntil = time.Time{}
-		// A late successful probe removes a failed-start cooldown, while
-		// retaining normal spacing for the remaining workers.
 		if next := time.Now().Add(connectionStartSpacing); a.next.After(next) {
 			a.next = next
 		}
@@ -417,27 +344,6 @@ func (l *connectionLease) accept() bool {
 		log.Printf("[CONNECTION] READY %d %s", a.epoch, l.path.kind())
 	}
 	a.notifyLocked()
-	return true
-}
-
-func connectionPathFailure(err error) bool {
-	if errors.Is(err, errWorkerWakeReauthentication) {
-		return false
-	}
-	if _, limited := workerPolicyLimit(err); limited {
-		return false
-	}
-	if isCredentialTURNError(err) || isTURNCapacityError(err) {
-		return false
-	}
-	if err != nil {
-		s := strings.ToUpper(err.Error())
-		for _, marker := range []string{"FATAL_AUTH", "FATAL_TRANSPORT", "CAPTCHA", "FLOOD", "CALL_FULL", "INVALID_JOIN_LINK"} {
-			if strings.Contains(s, marker) {
-				return false
-			}
-		}
-	}
 	return true
 }
 
@@ -481,9 +387,6 @@ func (l *connectionLease) finish(err error, cancelled bool) {
 					log.Printf("[CONNECTION] UDP_PARTIAL %d", a.epoch)
 				}
 			}
-			// An established channel is not a failed discovery
-			// attempt. A simultaneous loss of 27/108 workers must still leave
-			// the full bounded budget available for finding a replacement.
 			if !l.ready {
 				a.failures++
 			}
@@ -495,35 +398,8 @@ func (l *connectionLease) finish(err error, cancelled bool) {
 			}
 		} else if !l.ready {
 			a.failures++
-			// Authentication and admission control are not network evidence.
 			a.next = time.Now().Add(20 * time.Second)
 		}
 	}
 	a.notifyLocked()
-}
-
-func connectionFailureReason(err error) string {
-	if !connectionPathFailure(err) {
-		if _, limited := workerPolicyLimit(err); limited {
-			return "limit"
-		}
-		if isTURNCapacityError(err) {
-			return "capacity"
-		}
-		if err != nil && strings.Contains(err.Error(), "FATAL_TRANSPORT") {
-			return "protocol"
-		}
-		return "auth"
-	}
-	if err == nil {
-		return "closed"
-	}
-	lower := strings.ToLower(err.Error())
-	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline") {
-		return "timeout"
-	}
-	if errors.Is(err, context.Canceled) {
-		return "interrupted"
-	}
-	return "network"
 }

@@ -1,24 +1,15 @@
 package main
 
 // VK Teams is an independent guest credential provider. No personal VK
-// session, invitation hash, cookie or private backend is used by this path.
+// session, invitation hash, cookie, or private backend is used by this path.
 import (
-	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -26,9 +17,11 @@ import (
 	"github.com/google/uuid"
 )
 
-const teamsAPI = "https://u.myteam.vmailru.net/api/v149/"
-const teamsCallsAPI = "https://calls.okcdn.ru/fb.do"
-const teamsApplicationKey = "CIAPPDKGDIHBABABA"
+const (
+	teamsAPI            = "https://u.myteam.vmailru.net/api/v149/"
+	teamsCallsAPI       = "https://calls.okcdn.ru/fb.do"
+	teamsApplicationKey = "CIAPPDKGDIHBABABA"
+)
 
 type teamsFailure struct{ Stage, Code string }
 
@@ -82,100 +75,6 @@ func teamsRetryAfter(value string, now time.Time) time.Duration {
 	return time.Minute
 }
 
-// The store is encrypted with a per-profile key supplied over stdin by the
-// host. A file lock also serializes independent tunnel/diagnostic processes.
-type teamsProvider struct {
-	path              string
-	key               []byte
-	run               string
-	allowPendingRetry bool
-	post              func(context.Context, string, string, []byte, string) (map[string]json.RawMessage, time.Time, error)
-	now               func() time.Time
-}
-type teamsGuest struct {
-	Device       string          `json:"device"`
-	Token        string          `json:"token,omitempty"`
-	SN           string          `json:"sn,omitempty"`
-	AIM          string          `json:"aim,omitempty"`
-	CallToken    string          `json:"call_token,omitempty"`
-	Session      string          `json:"session,omitempty"`
-	Conversation string          `json:"conversation,omitempty"`
-	Pending      string          `json:"pending,omitempty"`
-	Run          string          `json:"run,omitempty"`
-	At           time.Time       `json:"at"`
-	Credentials  TurnCredentials `json:"credentials"`
-}
-type teamsDisk struct {
-	Version    int                 `json:"version"`
-	Groups     map[int]*teamsGuest `json:"groups"`
-	Attempts   []time.Time         `json:"attempts"`
-	PauseUntil time.Time           `json:"pause_until"`
-	PauseCode  string              `json:"pause_code,omitempty"`
-	PauseStage string              `json:"pause_stage,omitempty"`
-}
-
-var activeTeams *teamsProvider
-
-func newTeamsProvider(path, encodedKey string, allowPendingRetry bool) (*teamsProvider, error) {
-	key, err := base64.RawURLEncoding.DecodeString(encodedKey)
-	if err != nil || len(key) != 32 || !filepath.IsAbs(path) {
-		return nil, &teamsFailure{"storage", "STORAGE"}
-	}
-	p := &teamsProvider{path: path, key: key, run: uuid.NewString(), allowPendingRetry: allowPendingRetry, now: time.Now}
-	dialer := externalDialer(net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second})
-	transport := &http.Transport{Proxy: nil, DialContext: dialer.DialContext, TLSHandshakeTimeout: 12 * time.Second, ResponseHeaderTimeout: 20 * time.Second}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	p.post = func(ctx context.Context, target, contentType string, body []byte, aim string) (map[string]json.RawMessage, time.Time, error) {
-		// Fixed HTTPS destinations only. Never follow API redirects with tokens.
-		if target != teamsCallsAPI && !strings.HasPrefix(target, teamsAPI) {
-			return nil, time.Time{}, &teamsFailure{"request", "RESPONSE"}
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
-		if err != nil {
-			return nil, time.Time{}, &teamsFailure{"request", "RESPONSE"}
-		}
-		req.Header.Set("Content-Type", contentType)
-		req.Header.Set("Origin", "https://myteam.mail.ru")
-		req.Header.Set("Referer", "https://myteam.mail.ru/")
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
-		if aim != "" {
-			req.Header.Set("X-Teams-Aimsid", aim)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, time.Time{}, ctx.Err()
-			}
-			return nil, time.Time{}, &teamsFailure{"network", "NETWORK"}
-		}
-		defer resp.Body.Close()
-		date, _ := http.ParseTime(resp.Header.Get("Date"))
-		if resp.StatusCode == 429 {
-			reference := date
-			if reference.IsZero() {
-				reference = p.now()
-			}
-			return nil, date, &teamsDeferredFailure{&teamsFailure{"request", "LIMIT"}, teamsRetryAfter(resp.Header.Get("Retry-After"), reference)}
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, date, &teamsFailure{"request", "HTTP_" + strconv.Itoa(resp.StatusCode)}
-		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024+1))
-		if err != nil || len(raw) > 1024*1024 {
-			return nil, date, &teamsFailure{"response", "RESPONSE"}
-		}
-		var result map[string]json.RawMessage
-		if json.Unmarshal(raw, &result) != nil || result == nil {
-			return nil, date, &teamsFailure{"response", "RESPONSE"}
-		}
-		if err := teamsResponseError(result); err != nil {
-			return nil, date, err
-		}
-		return result, date, nil
-	}
-	return p, nil
-}
-
 func teamsResponseError(result map[string]json.RawMessage) error {
 	if code := teamsNumber(result, "error_code"); code != 0 {
 		failure := &teamsFailure{"calls", "API_" + strconv.Itoa(code)}
@@ -185,8 +84,6 @@ func teamsResponseError(result map[string]json.RawMessage) error {
 		return failure
 	}
 	response := teamsObject(result, "response")
-	// RAPI and WIM use different envelopes and success codes. In particular,
-	// RAPI auth/guest returns status.code=20000 on success, not an API error.
 	for _, status := range []struct{ code, success int }{
 		{teamsNumber(teamsObject(result, "status"), "code"), 20000},
 		{teamsNumber(response, "statusCode"), 200},
@@ -217,108 +114,17 @@ func teamsObject(value map[string]json.RawMessage, key string) map[string]json.R
 	_ = json.Unmarshal(value[key], &result)
 	return result
 }
+
 func teamsString(value map[string]json.RawMessage, key string) string {
 	var s string
 	_ = json.Unmarshal(value[key], &s)
 	return s
 }
+
 func teamsNumber(value map[string]json.RawMessage, key string) int {
 	var n int
 	_ = json.Unmarshal(value[key], &n)
 	return n
-}
-
-func (p *teamsProvider) read() (teamsDisk, error) {
-	d := teamsDisk{Version: 1, Groups: make(map[int]*teamsGuest)}
-	info, err := os.Lstat(p.path)
-	if os.IsNotExist(err) {
-		return d, nil
-	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 256*1024 {
-		return d, &teamsFailure{"storage", "STORAGE"}
-	}
-	data, err := os.ReadFile(p.path)
-	if err != nil {
-		return d, &teamsFailure{"storage", "STORAGE"}
-	}
-	block, _ := aes.NewCipher(p.key)
-	gcm, _ := cipher.NewGCM(block)
-	if len(data) < gcm.NonceSize() {
-		return d, &teamsFailure{"storage", "STORAGE"}
-	}
-	raw, err := gcm.Open(nil, data[:gcm.NonceSize()], data[gcm.NonceSize():], []byte("wdtt-teams-v1"))
-	if err != nil || json.Unmarshal(raw, &d) != nil || d.Version != 1 || d.Groups == nil || len(d.Groups) > 16 || len(d.Attempts) > 40 {
-		return teamsDisk{}, &teamsFailure{"storage", "STORAGE"}
-	}
-	return d, nil
-}
-func (p *teamsProvider) save(d teamsDisk) error {
-	raw, err := json.Marshal(d)
-	if err != nil {
-		return &teamsFailure{"storage", "STORAGE"}
-	}
-	block, _ := aes.NewCipher(p.key)
-	gcm, _ := cipher.NewGCM(block)
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err = rand.Read(nonce); err != nil {
-		return &teamsFailure{"storage", "STORAGE"}
-	}
-	data := gcm.Seal(nonce, nonce, raw, []byte("wdtt-teams-v1"))
-	f, err := os.CreateTemp(filepath.Dir(p.path), ".teams-*")
-	if err != nil {
-		return &teamsFailure{"storage", "STORAGE"}
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Rename(f.Name(), p.path)
-	}
-	if err != nil {
-		return &teamsFailure{"storage", "STORAGE"}
-	}
-	if err = syncTeamsDirectory(filepath.Dir(p.path)); err != nil {
-		return &teamsFailure{"storage", "STORAGE"}
-	}
-	return nil
-}
-
-// Reserve before dispatch, including on an uncertain response. These are local
-// circuit breakers, not a claim about a provider-approved service quota.
-func (p *teamsProvider) reserve(ctx context.Context, d *teamsDisk, g *teamsGuest, stage string) error {
-	now := p.now()
-	recent := make([]time.Time, 0, len(d.Attempts))
-	for _, at := range d.Attempts {
-		if now.Sub(at) < 10*time.Minute {
-			recent = append(recent, at)
-		}
-	}
-	d.Attempts = recent
-	if now.Before(d.PauseUntil) || len(recent) >= 40 {
-		return &teamsFailure{stage, "LIMIT"}
-	}
-	if len(recent) > 0 {
-		wait := 2*time.Second - now.Sub(recent[len(recent)-1])
-		if wait > 0 {
-			timer := time.NewTimer(wait)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-timer.C:
-			}
-		}
-	}
-	g.Pending = stage
-	g.Run = p.run
-	g.At = p.now()
-	d.Attempts = append(d.Attempts, g.At)
-	return p.save(*d)
 }
 
 func (p *teamsProvider) fetch(ctx context.Context, group int) (fetchedTurnCredentials, error) {
@@ -358,8 +164,6 @@ func (p *teamsProvider) fetch(ctx context.Context, group int) (fetchedTurnCreden
 		if !p.allowPendingRetry || g.Run == p.run || now.Sub(g.At) < time.Minute {
 			return fetchedTurnCredentials{}, &teamsFailure{g.Pending, "RETRY_REQUIRED"}
 		}
-		// A fresh explicit Connect operation may start one new attempt after a
-		// pause. Automatic service recovery never acknowledges uncertain writes.
 		g = nil
 	}
 	if g == nil || g.Credentials.Username != "" {
@@ -369,8 +173,6 @@ func (p *teamsProvider) fetch(ctx context.Context, group int) (fetchedTurnCreden
 	err = p.advance(ctx, &d, g)
 	var sessionFailure *teamsFailure
 	if errors.As(err, &sessionFailure) && sessionFailure.Stage == "call" && sessionFailure.Code == "API_102" {
-		// OK documents 102 as an expired session key. The call was rejected,
-		// so renew that key once using the existing guest, not a new identity.
 		g.Session, g.Pending = "", ""
 		if saveErr := p.save(d); saveErr != nil {
 			return fetchedTurnCredentials{}, saveErr
@@ -381,8 +183,6 @@ func (p *teamsProvider) fetch(ctx context.Context, group int) (fetchedTurnCreden
 	if err != nil {
 		var failure *teamsFailure
 		if errors.As(err, &failure) && teamsCanRetry(err) {
-			// Pending is cleared only for an acknowledged temporary refusal;
-			// ambiguous creation responses are never classified as retryable.
 			g.Pending = ""
 			wait := teamsRetryDelay(err)
 			if wait < 30*time.Second {
@@ -406,8 +206,6 @@ func (p *teamsProvider) fetch(ctx context.Context, group int) (fetchedTurnCreden
 	return fetchedTurnCredentials{Username: c.Username, Password: c.Password, ServerAddrs: cloneStringSlice(c.ServerAddrs), Lifetime: c.ExpiresAt.Sub(p.now()), Provider: "vk-teams"}, nil
 }
 
-// Revoke only the exact cached generation rejected by TURN. Healthy sessions
-// hold their own credentials and are not closed by this store update.
 func (p *teamsProvider) rejectCredentials(ctx context.Context, group int, user, pass string) error {
 	unlock, err := lockTeamsFile(ctx, p.path+".lock")
 	if err != nil {
@@ -422,8 +220,6 @@ func (p *teamsProvider) rejectCredentials(ctx context.Context, group int, user, 
 	if g == nil || g.Credentials.Username != user || g.Credentials.Password != pass {
 		return nil
 	}
-	// Avoid minting one guest per failing worker if freshly issued TURN access
-	// is rejected repeatedly. A later retry can recover without a manual reset.
 	if remaining := g.At.Add(time.Minute).Sub(p.now()); remaining > 0 {
 		return &teamsDeferredFailure{&teamsFailure{"turn", "LIMIT"}, remaining}
 	}
@@ -440,8 +236,6 @@ func teamsTURNRequiresRenewal(err error) bool {
 		strings.Contains(message, "invalid credential") || strings.Contains(message, "turn allocate auth")
 }
 
-// Each retry checks the offline/sleep policy in fetch. An injectable wait lets
-// tests exercise recovery and cancellation without wall-clock sleeps.
 func retryTeamsCredentials(ctx context.Context, fetch func() credentialFetchResult, wait func(context.Context, time.Duration) error) credentialFetchResult {
 	for {
 		result := fetch()
