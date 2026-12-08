@@ -8,6 +8,7 @@ import (
 	"fmt"
 	mathrand "math/rand/v2"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/crypto/chacha20"
 	"golang.org/x/crypto/chacha20poly1305"
@@ -26,6 +27,10 @@ const (
 	SmallPacketPaddingMax = 48
 	// SmallPacketThreshold is the WG payload size below which wider padding applies.
 	SmallPacketThreshold = 180
+	// HeaderMaskLen is the number of leading WireGuard bytes masked on large data packets.
+	// It covers the 16-byte WG Type 4 unencrypted header plus 16 bytes of prefix;
+	// the remaining bytes in large Type 4 packets are already ChaCha20-Poly1305 ciphertext.
+	HeaderMaskLen = 32
 	// MaxWireOverhead is the safe extra buffer headroom for RTP + tag + padding.
 	MaxWireOverhead = RTPHeaderLen + chacha20poly1305.Overhead + SmallPacketPaddingMax + 1
 )
@@ -75,10 +80,9 @@ func NewObfsConfig() *ObfsConfig {
 
 // ObfsState tracks per-direction monotonic RTP sequence numbers and timestamps.
 type ObfsState struct {
-	mu      sync.Mutex
 	initSeq uint16
 	initTs  uint32
-	count   uint64
+	count   atomic.Uint64
 }
 
 // NewObfsState creates a send state with random initial sequence and timestamp.
@@ -92,10 +96,7 @@ func NewObfsState() *ObfsState {
 }
 
 func (s *ObfsState) nextSeqTs() (uint16, uint32) {
-	s.mu.Lock()
-	c := s.count
-	s.count++
-	s.mu.Unlock()
+	c := s.count.Add(1) - 1
 	seq := s.initSeq + uint16(c)
 	ts := s.initTs + uint32(c)*960 + uint32(c>>16)
 	return seq, ts
@@ -250,8 +251,17 @@ func OpenControl(key, wire, dst []byte) (int, error) {
 	return len(plain), nil
 }
 
+func dataMaskLen(payloadLen int) int {
+	if payloadLen <= SmallPacketThreshold {
+		return payloadLen
+	}
+	return HeaderMaskLen
+}
+
 // MaskData masks an already-authenticated WireGuard packet with an RTP M=0 header
 // and ChaCha20 XOR stream cipher, avoiding double AEAD/Poly1305 overhead.
+// Large packets only mask the leading HeaderMaskLen bytes because the remaining
+// WireGuard Type 4 payload is already ChaCha20-Poly1305 ciphertext.
 func MaskData(dst, key, wgPacket []byte, cfg *ObfsConfig, state *ObfsState) ([]byte, error) {
 	if len(key) != WrapKeyLen {
 		return nil, fmt.Errorf("obfs: key must be %d bytes (got %d)", WrapKeyLen, len(key))
@@ -275,7 +285,11 @@ func MaskData(dst, key, wgPacket []byte, cfg *ObfsConfig, state *ObfsState) ([]b
 	if err != nil {
 		return nil, fmt.Errorf("obfs: stream init: %w", err)
 	}
-	stream.XORKeyStream(out[RTPHeaderLen:RTPHeaderLen+len(wgPacket)], wgPacket)
+	maskLen := dataMaskLen(len(wgPacket))
+	stream.XORKeyStream(out[RTPHeaderLen:RTPHeaderLen+maskLen], wgPacket[:maskLen])
+	if maskLen < len(wgPacket) {
+		copy(out[RTPHeaderLen+maskLen:RTPHeaderLen+len(wgPacket)], wgPacket[maskLen:])
+	}
 	padStart := RTPHeaderLen + len(wgPacket)
 	if padRand > 0 {
 		fillRandomPad(out[padStart : padStart+padRand])
@@ -304,6 +318,10 @@ func UnmaskData(key, wire, dst []byte) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("obfs: stream init: %w", err)
 	}
-	stream.XORKeyStream(dst[:len(body)], body)
+	maskLen := dataMaskLen(len(body))
+	stream.XORKeyStream(dst[:maskLen], body[:maskLen])
+	if maskLen < len(body) {
+		copy(dst[maskLen:len(body)], body[maskLen:])
+	}
 	return len(body), nil
 }

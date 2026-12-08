@@ -191,3 +191,97 @@ func TestMaskDataAppliesSmallPacketPaddingAndRejectsInvalidPadding(t *testing.T)
 		t.Fatalf("RTP sequence = %d -> %d, want +1", seq1, seq2)
 	}
 }
+
+func TestMaskUnmaskLargePacketHeaderOnlyAndSmallPacketFull(t *testing.T) {
+	key := testObfsKey(t, "partial-mask")
+	wrongKey := testObfsKey(t, "wrong-partial-mask")
+	cfg := &ObfsConfig{SSRC: 0xAABBCCDD, PayloadType: RTPPayloadType, PaddingMax: 0}
+	state := NewObfsState()
+
+	largeWG := make([]byte, 1280)
+	binary.LittleEndian.PutUint32(largeWG[:4], 4)
+	for i := 4; i < len(largeWG); i++ {
+		largeWG[i] = byte(i*7 + 3)
+	}
+
+	wireLarge, err := MaskData(nil, key, largeWG, cfg, state)
+	if err != nil {
+		t.Fatalf("MaskData large: %v", err)
+	}
+	wirePayload := wireLarge[RTPHeaderLen : len(wireLarge)-1]
+	if bytes.Equal(wirePayload[:HeaderMaskLen], largeWG[:HeaderMaskLen]) {
+		t.Fatal("leading header bytes were not masked")
+	}
+	if !bytes.Equal(wirePayload[HeaderMaskLen:], largeWG[HeaderMaskLen:]) {
+		t.Fatal("encrypted WireGuard tail was unnecessarily modified")
+	}
+
+	out := make([]byte, 2048)
+	n, err := UnmaskData(key, wireLarge, out)
+	if err != nil || !bytes.Equal(out[:n], largeWG) {
+		t.Fatalf("large round trip failed: n=%d err=%v", n, err)
+	}
+
+	wn, err := UnmaskData(wrongKey, wireLarge, out)
+	if err == nil && IsWireGuardPacket(out[:wn]) {
+		t.Fatal("wrong key produced valid WireGuard header")
+	}
+
+	handshake := make([]byte, 148)
+	binary.LittleEndian.PutUint32(handshake[:4], 1)
+	for i := 4; i < len(handshake); i++ {
+		handshake[i] = byte(i + 11)
+	}
+	wireSmall, err := MaskData(nil, key, handshake, cfg, state)
+	if err != nil {
+		t.Fatalf("MaskData small: %v", err)
+	}
+	padLen := int(wireSmall[len(wireSmall)-1])
+	smallWirePayload := wireSmall[RTPHeaderLen : len(wireSmall)-padLen]
+	if bytes.Equal(smallWirePayload[HeaderMaskLen:], handshake[HeaderMaskLen:]) {
+		t.Fatal("small packet tail should be masked in full")
+	}
+	n, err = UnmaskData(key, wireSmall, out)
+	if err != nil || !bytes.Equal(out[:n], handshake) {
+		t.Fatalf("small round trip failed: n=%d err=%v", n, err)
+	}
+}
+
+func BenchmarkMaskData1280(b *testing.B) {
+	key, _ := ParseObfsKey("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+	cfg := &ObfsConfig{SSRC: 0x11223344, PayloadType: RTPPayloadType, PaddingMax: DefaultPaddingMax}
+	state := NewObfsState()
+	pkt := make([]byte, 1280)
+	pkt[0] = 4
+	dst := make([]byte, 2048)
+
+	b.SetBytes(int64(len(pkt)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := MaskData(dst[:0], key, pkt, cfg, state)
+		if err != nil {
+			b.Fatal(err)
+		}
+		dst = out[:0]
+	}
+}
+
+func BenchmarkUnmaskData1280(b *testing.B) {
+	key, _ := ParseObfsKey("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+	cfg := &ObfsConfig{SSRC: 0x11223344, PayloadType: RTPPayloadType, PaddingMax: DefaultPaddingMax}
+	state := NewObfsState()
+	pkt := make([]byte, 1280)
+	pkt[0] = 4
+	wire, _ := MaskData(nil, key, pkt, cfg, state)
+	dst := make([]byte, 2048)
+
+	b.SetBytes(int64(len(pkt)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := UnmaskData(key, wire, dst); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
