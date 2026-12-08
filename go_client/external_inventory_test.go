@@ -50,18 +50,6 @@ func TestExternalSocketConstructionInventory(t *testing.T) {
 					if name != "external_network_other.go" && !(name == "socks5_server.go" && fn.Name.Name == "serveUDPAssociation") {
 						t.Errorf("review packet socket in %s/%s", name, fn.Name.Name)
 					}
-				case "tlsclient.NewHttpClient":
-					protected := false
-					for _, arg := range call.Args {
-						if c, ok := arg.(*ast.CallExpr); ok {
-							if ident, ok := c.Fun.(*ast.Ident); ok && ident.Name == "externalTLSOptions" {
-								protected = true
-							}
-						}
-					}
-					if !protected {
-						t.Errorf("VK HTTP client bypasses protection in %s", name)
-					}
 				}
 				return true
 			})

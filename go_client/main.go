@@ -25,24 +25,16 @@ import (
 	"time"
 )
 
-type CaptchaResult struct {
-	RequestID string
-	Value     string
-}
-
 const startupConfigPrefix = "START_CONFIG|"
 
 type nativeStartupSecrets struct {
-	VKHashes             string         `json:"vk_hashes"`
-	ConnectionPassword   string         `json:"connection_password"`
-	CustomVKClientID     string         `json:"custom_vk_client_id"`
-	CustomVKClientSecret string         `json:"custom_vk_client_secret"`
-	SocksUsername        string         `json:"socks_username,omitempty"`
-	SocksPassword        string         `json:"socks_password,omitempty"`
-	Routing              *systemRouting `json:"routing,omitempty"`
-	TeamsStore           string         `json:"teams_store,omitempty"`
-	TeamsKey             string         `json:"teams_key,omitempty"`
-	TeamsRetryPending    bool           `json:"teams_retry_pending,omitempty"`
+	ConnectionPassword string         `json:"connection_password"`
+	SocksUsername      string         `json:"socks_username,omitempty"`
+	SocksPassword      string         `json:"socks_password,omitempty"`
+	Routing            *systemRouting `json:"routing,omitempty"`
+	TeamsStore         string         `json:"teams_store,omitempty"`
+	TeamsKey           string         `json:"teams_key,omitempty"`
+	TeamsRetryPending  bool           `json:"teams_retry_pending,omitempty"`
 }
 
 type nativeStartupConfigResult struct {
@@ -70,51 +62,6 @@ func decodeNativeStartupSecrets(payload string) (nativeStartupSecrets, error) {
 	return secrets, nil
 }
 
-// CaptchaResultChan — канал для получения токена капчи из внешнего решателя (WebView)
-var CaptchaResultChan = make(chan CaptchaResult, 8)
-var captchaRequestSequence atomic.Uint64
-var captchaResultWaiters = struct {
-	sync.Mutex
-	byRequestID map[string]chan CaptchaResult
-}{
-	byRequestID: make(map[string]chan CaptchaResult),
-}
-
-var captchaModeValue atomic.Value
-var vkCallsPreflightEnabled atomic.Bool
-
-func init() {
-	captchaModeValue.Store("auto")
-	vkCallsPreflightEnabled.Store(true)
-}
-
-func normalizeCaptchaMode(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "auto", "rjs", "wv":
-		return strings.ToLower(strings.TrimSpace(mode))
-	default:
-		return "auto"
-	}
-}
-
-func setCaptchaMode(mode string) string {
-	normalized := normalizeCaptchaMode(mode)
-	captchaModeValue.Store(normalized)
-	return normalized
-}
-
-func getCaptchaMode() string {
-	mode, _ := captchaModeValue.Load().(string)
-	if mode == "" {
-		return "auto"
-	}
-	return mode
-}
-
-func setVKCallsPreflight(enabled bool) {
-	vkCallsPreflightEnabled.Store(enabled)
-}
-
 func normalizeBooleanFlagArgs(args []string, flagName string) []string {
 	result := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
@@ -129,195 +76,6 @@ func normalizeBooleanFlagArgs(args []string, flagName string) []string {
 		result = append(result, args[i])
 	}
 	return result
-}
-
-func runHashChecks(ctx context.Context, hashes []string, streamOnly bool, sni string) {
-	runHashChecksUsing(ctx, hashes, streamOnly, sni, GetCreds, probeHashTURN)
-}
-
-func runHashChecksUsing(ctx context.Context, hashes []string, streamOnly bool, sni string,
-	fetch func(context.Context, string, int) (string, string, []string, error),
-	probe func(context.Context, hashTURNProbeInput) (string, error),
-) {
-	if len(hashes) > 4 {
-		hashes = hashes[:4]
-	}
-	log.Printf("[CHECK] Проверка VK-хешей: %d", len(hashes))
-	var sharedErr error
-	for i, hash := range hashes {
-		if i > 0 {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(1500 * time.Millisecond):
-			}
-		}
-		printPlatformHashCheckStart(i+1, hash)
-		checkCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		var user, pass string
-		var turnURLs []string
-		err := sharedErr
-		if err == nil {
-			user, pass, turnURLs, err = fetch(checkCtx, hash, (i+1)*100)
-		}
-		path := ""
-		if err == nil {
-			path, err = probe(checkCtx, hashTURNProbeInput{Username: user, Password: pass, Addresses: turnURLs, StreamFirst: streamOnly, SNI: sni})
-		}
-		cancel()
-
-		status, message := classifyHashCheckError(err)
-		if err == nil {
-			status = "ok"
-			message = "Соединение с ВК проверено (" + path + "). Передача трафика до вашего сервера проверяется при подключении VPN или прокси."
-		} else if code := hashTURNCode(err); strings.HasPrefix(code, "TURN_") {
-			var probe *hashTURNError
-			if errors.As(err, &probe) {
-				status = "network"
-				message = "ВК выдал данные подключения, но соединение с TURN не подтверждено. Хеш не помечен закрытым. Повторите проверку позже."
-				if probe.code == "TURN_LIMIT" {
-					status = "limited"
-					message = "Сервер звонков временно ограничил подключения. Подождите и повторите проверку."
-				}
-			}
-		}
-		if status == "limited" || status == "captcha" || authorizedVKNeedsAction(err) {
-			sharedErr = err
-		}
-		printPlatformHashCheck(i+1, hash, status, sanitizeHashCheckMessage(message))
-	}
-}
-
-func classifyHashCheckError(err error) (string, string) {
-	if status, message, ok := classifyAuthorizedVKError(err); ok {
-		return status, message
-	}
-	if err == nil {
-		return "ok", ""
-	}
-	text := strings.ToLower(err.Error())
-	switch {
-	case strings.Contains(text, "error_code:9005") || strings.Contains(text, "error_code:960") || strings.Contains(text, "call requires auth"):
-		code := ""
-		for _, candidate := range []string{"960", "9005"} {
-			if strings.Contains(text, "error_code:"+candidate) {
-				code = " (код " + candidate + ")"
-				break
-			}
-		}
-		return "auth_required", "VK требует вход" + code + "; настройка звонка может разрешать анонимный вход"
-	case strings.Contains(text, "captcha_required") || strings.Contains(text, "captcha_wait_required"):
-		return "captcha", "VK просит капчу"
-	case strings.Contains(text, "invalid_join_link") ||
-		strings.Contains(text, "call not found") ||
-		strings.Contains(text, "join link is not valid") ||
-		strings.Contains(text, "error 9000") ||
-		strings.Contains(text, "error 9008") ||
-		strings.Contains(text, "error_code:9000") ||
-		strings.Contains(text, "error_code:9008"):
-		return "dead", "Звонок не найден или закрыт"
-	case strings.Contains(text, "anon_blocked") || strings.Contains(text, "anonymous join is disabled"):
-		return "blocked", "VK отклонил анонимный вход по этой ссылке"
-	case strings.Contains(text, "call_full") || strings.Contains(text, "call is full"):
-		return "full", "В звонке сейчас нет свободных мест"
-	case strings.Contains(text, "flood") || strings.Contains(text, "rate limit") || strings.Contains(text, "error_code:29"):
-		return "limited", "VK временно ограничил запросы"
-	case strings.Contains(text, "timeout") || strings.Contains(text, "deadline") || strings.Contains(text, "lookup") ||
-		strings.Contains(text, "network") || strings.Contains(text, "vk https"):
-		return "network", "Сетевая ошибка"
-	default:
-		return "error", err.Error()
-	}
-}
-
-func sanitizeHashCheckMessage(message string) string {
-	message = strings.ReplaceAll(message, "\n", " ")
-	message = strings.ReplaceAll(message, "\r", " ")
-	message = strings.ReplaceAll(message, "|", "/")
-	if len(message) > 180 {
-		end := 180
-		for end > 0 && message[end]&0xc0 == 0x80 {
-			end--
-		}
-		return message[:end]
-	}
-	return message
-}
-
-func nextCaptchaRequestID(streamID int) string {
-	return fmt.Sprintf("%d-%d", streamID, captchaRequestSequence.Add(1))
-}
-
-func parseCaptchaResultPayload(payload string) CaptchaResult {
-	parts := strings.SplitN(payload, "|", 2)
-	if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" {
-		return CaptchaResult{RequestID: strings.TrimSpace(parts[0]), Value: strings.TrimSpace(parts[1])}
-	}
-	return CaptchaResult{Value: strings.TrimSpace(payload)}
-}
-
-func captchaResultMatchesRequest(result CaptchaResult, requestID string) bool {
-	return result.RequestID == "" || result.RequestID == requestID
-}
-
-func registerCaptchaResultWaiter(requestID string) (<-chan CaptchaResult, func()) {
-	requestID = strings.TrimSpace(requestID)
-	if requestID == "" {
-		return CaptchaResultChan, func() {}
-	}
-
-	ch := make(chan CaptchaResult, 1)
-	captchaResultWaiters.Lock()
-	captchaResultWaiters.byRequestID[requestID] = ch
-	captchaResultWaiters.Unlock()
-
-	cleanup := func() {
-		captchaResultWaiters.Lock()
-		if captchaResultWaiters.byRequestID[requestID] == ch {
-			delete(captchaResultWaiters.byRequestID, requestID)
-		}
-		captchaResultWaiters.Unlock()
-	}
-	return ch, cleanup
-}
-
-func deliverCaptchaResult(ch chan CaptchaResult, result CaptchaResult) bool {
-	select {
-	case ch <- result:
-		return true
-	default:
-		return false
-	}
-}
-
-func enqueueCaptchaResult(result CaptchaResult) {
-	if result.RequestID != "" {
-		captchaResultWaiters.Lock()
-		ch := captchaResultWaiters.byRequestID[result.RequestID]
-		captchaResultWaiters.Unlock()
-		if ch == nil {
-			log.Printf("[КАПЧА] Запоздалый результат без активного ожидателя request=%q", result.RequestID)
-			return
-		}
-		if !deliverCaptchaResult(ch, result) {
-			log.Printf("[КАПЧА] Очередь результата заполнена request=%q", result.RequestID)
-		}
-		return
-	}
-
-	select {
-	case CaptchaResultChan <- result:
-		return
-	default:
-	}
-	select {
-	case <-CaptchaResultChan:
-	default:
-	}
-	select {
-	case CaptchaResultChan <- result:
-	default:
-	}
 }
 
 // The Windows service sends this only after it has secured the active private hotspot.
@@ -335,12 +93,8 @@ func main() {
 	if printRuntimeInfo() {
 		return
 	}
-	if runTURNCheckCLI() {
-		return
-	}
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 	configurePlatformLogs()
-	os.Args = normalizeBooleanFlagArgs(os.Args, "-vkcalls-preflight")
 	os.Args = normalizeBooleanFlagArgs(os.Args, "-turn-stream-first")
 	os.Args = normalizeBooleanFlagArgs(os.Args, "-rt-masque")
 	os.Args = normalizeBooleanFlagArgs(os.Args, "-rt-masque-accept-tos")
@@ -372,17 +126,13 @@ func main() {
 
 	var connectionController atomic.Pointer[connectionPolicy]
 	connectionController.Store(newConnectionPolicy("", false))
-	// STDIN для конфигурации запуска, PAUSE/RESUME/STOP и CAPTCHA_RESULT.
-	// Секреты запуска не передаются через argv/environment, где их может
-	// прочитать системная диагностика Android.
+	// STDIN для конфигурации запуска и команд управления жизненным циклом.
+	// Секреты запуска не передаются через argv/environment.
 	go func() {
 		scanner := bufio.NewScanner(os.Stdin)
 		scanner.Buffer(make([]byte, 4096), 48*1024)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
-			if acceptAuthorizedVKResult(line) {
-				continue
-			}
 			deviceSleepCommand := line == "DEVICE_SLEEP" || line == "DEVICE_SLEEP_HOLD" ||
 				line == "DEVICE_SLEEP_STARTUP" || line == "DEVICE_WAKE"
 			if controller := connectionController.Load(); controller != nil && !deviceSleepCommand {
@@ -470,10 +220,6 @@ func main() {
 				log.Printf("[STDIN] Команда STOP")
 				cancel()
 				return
-			case strings.HasPrefix(line, "CAPTCHA_RESULT|"):
-				result := parseCaptchaResultPayload(strings.TrimPrefix(line, "CAPTCHA_RESULT|"))
-				enqueueCaptchaResult(result)
-				log.Printf("[КАПЧА] Результат от Kotlin принят (request=%q)", result.RequestID)
 			default:
 				log.Printf("[STDIN] Неизвестная команда проигнорирована")
 			}
@@ -494,31 +240,20 @@ func main() {
 	host := flag.String("turn", "", "переопределить IP TURN")
 	port := flag.String("port", "", "переопределить порт TURN")
 	listen := flag.String("listen", "127.0.0.1:9000", "локальный адрес")
-	vkHash := flag.String("vk", "", "хеши VK-звонков (через запятую)")
 	peerAddr := flag.String("peer", "", "адрес:порт VPS сервера")
 	numW := flag.Int("n", 24, "количество воркеров (кратно 9)")
-	checkHashes := flag.Bool("check-hashes", false, "проверить VK-хеши и выйти")
 	configFirstStart := flag.Bool(
 		"config-first-start",
 		false,
 		"дождаться GETCONF перед запуском остальных воркеров",
 	)
-	hashFallback := flag.Bool(
-		"hash-fallback",
-		false,
-		"использовать остальные VK-хеши как резерв групп",
-	)
-
-	experiment := flag.String("transport-experiment", experimentAuto, "transport compatibility: auto|standard|uplink")
+	experiment := flag.String("transport-experiment", experimentAuto, "transport compatibility: auto|standard")
 	metrics := flag.Bool("transport-metrics", false, "обезличенные метрики очередей и порядка пакетов")
 	deviceID := flag.String("device-id", "unknown", "уникальный ID устройства")
 	deviceInfo := flag.String("device-info", "", "JSON с безопасной информацией об устройстве")
 	transportSessionFlag := flag.String("transport-session", "", "поколение текущего запуска транспорта")
 	connPassword := flag.String("password", "", "пароль подключения")
-	captchaMode := flag.String("captcha-mode", "auto", "режим обхода капчи (auto/wv/rjs)")
-	vkAuthorized := flag.Bool("vk-authorized", false, "получать TURN через локальную авторизованную сессию Android")
-	vkTeams := flag.Bool("vk-teams", false, "гостевой доступ ВК Teams без аккаунта и хешей")
-	vkCallsPreflight := flag.Bool("vkcalls-preflight", true, "пробовать VKCalls до captcha-цепочки")
+	vkTeams := flag.Bool("vk-teams", true, "гостевой доступ ВК Teams без аккаунта и хешей")
 	connectionUDPBackoff := flag.Int("connection-udp-backoff", 0, "пауза после недавнего отказа UDP, секунды")
 	turnStreamFirst := flag.Bool(
 		"turn-stream-first",
@@ -550,8 +285,6 @@ func main() {
 		"",
 		"локальный loopback-выход только для регистрации WARP API",
 	)
-	fingerprint := flag.String("fingerprint", "firefox", "браузерный фингерпринт (firefox, chrome, safari, ios, android)")
-	clientIdsFlag := flag.String("client-ids", "", "ID клиентов VK через запятую")
 	startupConfigStdin := flag.Bool(
 		"startup-config-stdin",
 		false,
@@ -569,9 +302,8 @@ func main() {
 	proxyAllowedCIDR := flag.String("proxy-allow-cidr", "", "разрешённая подсеть клиента для LAN-прокси")
 
 	flag.Parse()
-	if *vkTeams {
-		dnsProbeHost = "u.myteam.vmailru.net"
-	}
+	_ = vkTeams
+	dnsProbeHost = "u.myteam.vmailru.net"
 	setupPlatformNetwork()
 	transportMetricsEnabled = *metrics
 	var startupSecrets nativeStartupSecrets
@@ -582,7 +314,6 @@ func main() {
 				log.Fatal("[КЛИЕНТ] Некорректная конфигурация запуска из stdin")
 			}
 			startupSecrets = result.secrets
-			*vkHash = startupSecrets.VKHashes
 			*connPassword = startupSecrets.ConnectionPassword
 		case <-time.After(10 * time.Second):
 			log.Fatal("[КЛИЕНТ] Конфигурация запуска из stdin не получена")
@@ -590,14 +321,14 @@ func main() {
 			return
 		}
 	}
-	if err := preparePlatformNetwork(*checkHashes); err != nil {
+	if err := preparePlatformNetwork(); err != nil {
 		log.Fatal("[UNDERLAY] Physical network unavailable")
 	}
 	if err := configurePlatformRouting(startupSecrets.Routing); err != nil {
 		log.Fatal("VPN_ERROR|routing")
 	}
 	normalizedClientMode := strings.ToLower(strings.TrimSpace(*clientMode))
-	if err := validatePlatformMode(normalizedClientMode, *checkHashes); err != nil {
+	if err := validatePlatformWGEndpoint(*listen); err != nil && normalizedClientMode == "vpn" {
 		log.Fatal(err)
 	}
 	if normalizedClientMode != "vpn" && normalizedClientMode != "auto" && normalizedClientMode != "socks5" && normalizedClientMode != "http" {
@@ -628,23 +359,28 @@ func main() {
 	if transportSession == "" {
 		transportSession = newTransportSession()
 	}
-	activeCaptchaMode := setCaptchaMode(*captchaMode)
-	setVKCallsPreflight(*vkCallsPreflight)
-	authorizedVKEnabled.Store(*vkAuthorized)
-	if *vkTeams {
-		if *vkAuthorized || *checkHashes {
-			log.Fatal("[ВК Teams] Несовместимый режим запуска")
+	teamsStorePath := startupSecrets.TeamsStore
+	teamsStoreKey := startupSecrets.TeamsKey
+	if teamsStorePath == "" && teamsStoreKey == "" && !*startupConfigStdin {
+		tempDir, tempErr := os.MkdirTemp("", "wdtt-teams-*")
+		if tempErr != nil {
+			log.Fatal("[ВК Teams] Не удалось создать временное хранилище")
 		}
-		var err error
-		activeTeams, err = newTeamsProvider(startupSecrets.TeamsStore, startupSecrets.TeamsKey, startupSecrets.TeamsRetryPending)
-		if err != nil {
-			log.Fatal("[ВК Teams] Не удалось открыть защищённое хранилище")
+		defer os.RemoveAll(tempDir)
+		var rawKey [32]byte
+		if _, randErr := rand.Read(rawKey[:]); randErr != nil {
+			log.Fatal("[ВК Teams] Не удалось инициализировать ключ хранилища")
 		}
-		*vkHash = "teams"
-		*hashFallback = false
-		setVKCallsPreflight(false)
-		log.Print("[ВК] Режим: Без аккаунта · ВК Teams")
+		teamsStorePath = tempDir + string(os.PathSeparator) + "guest.enc"
+		teamsStoreKey = base64.RawURLEncoding.EncodeToString(rawKey[:])
 	}
+	var err error
+	activeTeams, err = newTeamsProvider(teamsStorePath, teamsStoreKey, startupSecrets.TeamsRetryPending)
+	if err != nil {
+		log.Fatal("[ВК Teams] Не удалось открыть защищённое хранилище")
+	}
+	log.Print("[ВК] Режим: Без аккаунта · ВК Teams")
+
 	normalizedTurnSNI, turnSNIErr := normalizeTURNFrontSNI(*turnSNI)
 	if turnSNIErr != nil {
 		log.Fatalf("[КЛИЕНТ] Некорректный TURN SNI: %v", turnSNIErr)
@@ -656,41 +392,6 @@ func main() {
 	log.Printf("[ПОДКЛЮЧЕНИЕ] %s", mode)
 	if normalizedTurnSNI != "" {
 		log.Printf("[TURN] Внешний TLS SNI=%s", normalizedTurnSNI)
-	}
-
-	if *vkHash == "" {
-		log.Fatal("[КЛИЕНТ] Нужен -vk")
-	}
-
-	if *fingerprint != "" {
-		SetActiveFingerprint(*fingerprint)
-	}
-	customClientID := os.Getenv("WDTT_CUSTOM_VK_CLIENT_ID")
-	customClientSecret := os.Getenv("WDTT_CUSTOM_VK_CLIENT_SECRET")
-	_ = os.Unsetenv("WDTT_CUSTOM_VK_CLIENT_ID")
-	_ = os.Unsetenv("WDTT_CUSTOM_VK_CLIENT_SECRET")
-	if *startupConfigStdin {
-		customClientID = startupSecrets.CustomVKClientID
-		customClientSecret = startupSecrets.CustomVKClientSecret
-	}
-	if !*vkTeams && *clientIdsFlag != "" {
-		SetActiveClientIds(*clientIdsFlag)
-	}
-	if !*vkTeams && !authorizedVKEnabled.Load() && (customClientID != "" || customClientSecret != "") {
-		if err := SetCustomVKCredentials(customClientID, customClientSecret); err != nil {
-			log.Fatalf("[КЛИЕНТ] Некорректные пользовательские реквизиты VK: %v", err)
-		}
-	}
-
-	hashes := ParseHashes(*vkHash)
-	if len(hashes) == 0 {
-		log.Fatal("[КЛИЕНТ] Нет хешей VK")
-	}
-
-	if *checkHashes {
-		SetHashCheckMode(true)
-		runHashChecks(ctx, hashes, *turnStreamFirst, normalizedTurnSNI)
-		return
 	}
 
 	if *peerAddr == "" {
@@ -728,9 +429,8 @@ func main() {
 		*numW = workersPerGroup
 	}
 	*numW = (*numW / workersPerGroup) * workersPerGroup
-	useConfigFirstStart := true // Both connection modes verify the server before adding workers.
-	_ = configFirstStart        // Retained CLI option for callers using the existing startup contract.
-	useHashFallback := *hashFallback
+	useConfigFirstStart := true
+	_ = configFirstStart
 
 	var masqueManager *warpMasqueManager
 	if *rtMasque {
@@ -759,7 +459,6 @@ func main() {
 		Experiment:  *experiment,
 		Host:        *host,
 		Port:        *port,
-		Hashes:      hashes,
 		TLSFrontSNI: normalizedTurnSNI,
 		Masque:      masqueManager,
 		WrapKey:     wrapKey,
@@ -819,33 +518,14 @@ func main() {
 		wrapStatus = "ON (password HKDF + RTP AEAD)"
 	}
 
-	captchaStatus := "AUTO: each fresh challenge starts with WBV Auto -> Go v2 -> Manual WBV"
-	switch activeCaptchaMode {
-	case "wv":
-		captchaStatus = "WBV selected in Android"
-	case "rjs":
-		captchaStatus = "RJS: each fresh challenge starts with WBV Auto -> Go v2 -> Manual WBV"
-	}
-
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
-	if !*vkTeams {
-		log.Printf("[КЛИЕНТ] VK Creds: Client IDs: %s", GetActiveClientIdsString())
-	}
-	log.Printf("[КЛИЕНТ] TLS: %s fingerprint", GetActiveFingerprint())
 	log.Printf("[КЛИЕНТ] Воркеров: %d (групп: %d, по %d)", *numW, numGroups, workersPerGroup)
-	if *vkTeams {
-		log.Print("[КЛИЕНТ] ВК Teams: гостевой доступ; хеши и личный аккаунт не используются")
-	} else {
-		log.Printf("[КЛИЕНТ] Хешей: %d", len(hashes))
-	}
+	log.Print("[КЛИЕНТ] ВК Teams: гостевой доступ; хеши и личный аккаунт не используются")
 	log.Printf("[КЛИЕНТ] Слушаю: %s | Пир: %s", *listen, cleanPeerAddr)
 	log.Printf("[КЛИЕНТ] Протокол: UDP")
 	log.Printf("[КЛИЕНТ] WRAP: %s", wrapStatus)
 	log.Printf("[WRAP] Ключ выведен из пароля, режим RTP AEAD активен")
 	log.Printf("[КЛИЕНТ] Идентификатор устройства инициализирован")
-	if !*vkTeams {
-		log.Printf("[КЛИЕНТ] Captcha: %s", captchaStatus)
-	}
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
 
 	stats := NewStats()
@@ -960,7 +640,7 @@ func main() {
 
 	var wg sync.WaitGroup
 	workerIDCounter := 1
-	startInterval := workerStartInterval(len(hashes), *turnStreamFirst)
+	startInterval := workerStartInterval(*turnStreamFirst)
 	workerStarts := newStartPacer(startInterval)
 	credentialRequests := newCredentialRequestGate(credentialRequestCooldown)
 	configStartGate := newConfigFirstStartGate(useConfigFirstStart)
@@ -969,11 +649,7 @@ func main() {
 		"[КЛИЕНТ] Быстрый запуск: новый воркер каждые %v, запросы реквизитов последовательные",
 		startInterval,
 	)
-	if !*vkTeams {
-		log.Printf("[КЛИЕНТ] Распределение потоков по VK-хешам: %v", workerDistributionByHash(*numW, len(hashes)))
-	} else {
-		log.Printf("[ВК Teams] Гостевых групп: %d; до %d потоков на группу", numGroups, workersPerGroup)
-	}
+	log.Printf("[ВК Teams] Гостевых групп: %d; до %d потоков на группу", numGroups, workersPerGroup)
 
 	for g := 0; g < numGroups; g++ {
 		isFirst := (g == 0)
@@ -1003,16 +679,15 @@ func main() {
 			isFirstGroup bool,
 			configChan chan<- string,
 			workerIds []int,
-			startHashIndex int,
 			waitPrimary <-chan struct{},
 			signalPrimary chan<- struct{},
 		) {
 			defer wg.Done()
-			WorkerGroup(ctx, cancel, groupID, startHashIndex, tp, peer, disp, localPort,
-				isFirstGroup, configChan, workerIds, *numW, useHashFallback, &pauseFlag,
+			WorkerGroup(ctx, cancel, groupID, tp, peer, disp, localPort,
+				isFirstGroup, configChan, workerIds, *numW, &pauseFlag,
 				*deviceID, *connPassword, *deviceInfo, transportSession, stats, *turnStreamFirst,
 				configStartGate, workerStarts, credentialRequests, waitPrimary, signalPrimary)
-		}(gID, isFirst, cc, ids, g, waitForPrimaryCredentials, signalPrimaryCredentials)
+		}(gID, isFirst, cc, ids, waitForPrimaryCredentials, signalPrimaryCredentials)
 	}
 
 	wg.Wait()

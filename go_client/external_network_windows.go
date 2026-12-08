@@ -11,7 +11,6 @@ import (
 	"syscall"
 	"time"
 
-	tlsclient "github.com/bogdanfinn/tls-client"
 	"golang.org/x/sys/windows"
 )
 
@@ -27,16 +26,7 @@ const ipv6UnicastIF = 31
 // its existing early resolver setup through external_network_other.go.
 func setupPlatformNetwork() {}
 
-var hashCheckSystemNetwork bool
-
-func preparePlatformNetwork(checkOnly bool) error {
-	// Hash checks exit before any VPN/transport startup. Use the current Windows
-	// network (including a user's other VPN); do not bypass its routing or DNS.
-	hashCheckSystemNetwork = checkOnly
-	if checkOnly {
-		deviceSystemResolver = net.DefaultResolver
-		return nil
-	}
+func preparePlatformNetwork() error {
 	if *underlayV4 == 0 || *underlayV4 > 0xffffff || *underlayV6 > 0xffffff {
 		return errors.New("invalid Windows underlay interface")
 	}
@@ -57,9 +47,6 @@ func preparePlatformNetwork(checkOnly bool) error {
 func platformStdinClosed(cancel context.CancelFunc) { cancel() }
 
 func externalControl(network, address string, raw syscall.RawConn) error {
-	if hashCheckSystemNetwork {
-		return nil
-	}
 	// Explicit local IPC/test endpoints never traverse a physical interface.
 	// External hostnames have already been resolved by net.Dialer at this point.
 	if host, _, err := net.SplitHostPort(address); err == nil {
@@ -95,12 +82,6 @@ func externalControl(network, address string, raw syscall.RawConn) error {
 func externalDialer(value net.Dialer) *net.Dialer {
 	value.Control = externalControl
 	return &value
-}
-
-func externalTLSOptions(options ...tlsclient.HttpClientOption) []tlsclient.HttpClientOption {
-	// tls-client's own H3 sockets bypass WithDialer. MASQUE's explicit H3 path
-	// remains supported through externalListenUDP. No unbound implicit fallback.
-	return append(options, tlsclient.WithDialer(*externalDialer(net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second})), tlsclient.WithDisableHttp3())
 }
 
 func externalListenUDP(ctx context.Context) (*net.UDPConn, error) {

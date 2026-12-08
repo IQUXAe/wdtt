@@ -9,15 +9,12 @@ import (
 
 func TestDecodeNativeStartupSecrets(t *testing.T) {
 	want := nativeStartupSecrets{
-		VKHashes:             "https://example.invalid/join/test",
-		ConnectionPassword:   "connection-secret",
-		CustomVKClientID:     "1234567",
-		CustomVKClientSecret: "client-secret",
-		SocksUsername:        "local-user",
-		SocksPassword:        "local-password",
-		TeamsStore:           "/local/private/guest.enc",
-		TeamsKey:             "fixture-key",
-		TeamsRetryPending:    true,
+		ConnectionPassword: "connection-secret",
+		SocksUsername:      "local-user",
+		SocksPassword:      "local-password",
+		TeamsStore:         "/local/private/guest.enc",
+		TeamsKey:           "fixture-key",
+		TeamsRetryPending:  true,
 	}
 	raw, err := json.Marshal(want)
 	if err != nil {

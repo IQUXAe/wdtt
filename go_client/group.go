@@ -29,81 +29,12 @@ const (
 	credentialRequestCooldown = 100 * time.Millisecond
 )
 
-// workerStartInterval выбирает темп только для начального набора сессии.
-// Несколько независимых VK-хешей распределяют нагрузку между группами, поэтому
-// их можно запускать быстрее. Для единственного хеша и TCP/TLS режима «Сеть
-// РТ» оставляем более щадящий темп: это снижает вероятность flood/CAPTCHA и
-// всплеска тяжёлых TLS-подключений.
-func workerStartInterval(hashCount int, turnStreamFirst bool) time.Duration {
+// workerStartInterval задаёт темп для начального запуска воркеров группы.
+func workerStartInterval(turnStreamFirst bool) time.Duration {
 	if turnStreamFirst {
 		return 125 * time.Millisecond
 	}
-	switch {
-	case hashCount >= 3:
-		return 100 * time.Millisecond
-	case hashCount == 2:
-		return 125 * time.Millisecond
-	default:
-		return 150 * time.Millisecond
-	}
-}
-
-// workerDistributionByHash возвращает, сколько воркеров получит каждый
-// уникальный хеш. Одна группа всегда содержит workersPerGroup воркеров.
-func workerDistributionByHash(workerCount, hashCount int) []int {
-	if hashCount < 1 {
-		return nil
-	}
-	distribution := make([]int, hashCount)
-	groupCount := workerCount / workersPerGroup
-	for group := 0; group < groupCount; group++ {
-		distribution[group%hashCount] += workersPerGroup
-	}
-	return distribution
-}
-
-func workerHashCandidates(hashes []string, hashIndex, requestedWorkers int, fallback bool) []string {
-	if len(hashes) == 0 {
-		return nil
-	}
-	primary := ((hashIndex % len(hashes)) + len(hashes)) % len(hashes)
-	if !fallback || len(hashes) == 1 {
-		return []string{hashes[primary]}
-	}
-
-	groupCount := requestedWorkers / workersPerGroup
-	if groupCount < 1 {
-		groupCount = 1
-	}
-	primaryCount := min(groupCount, len(hashes))
-	result := make([]string, 0, len(hashes))
-	result = append(result, hashes[primary])
-
-	// First prefer hashes that do not own a primary group for the selected
-	// worker count, then cycle through every other configured hash. This works
-	// for every supported combination of 9..108 workers and 1..4 hashes.
-	unusedCount := len(hashes) - primaryCount
-	for offset := 0; offset < unusedCount; offset++ {
-		index := primaryCount + (primary+offset)%unusedCount
-		result = append(result, hashes[index])
-	}
-	for offset := 1; offset < primaryCount; offset++ {
-		index := (primary + offset) % primaryCount
-		result = append(result, hashes[index])
-	}
-	return result
-}
-
-func shouldRotateRelayHash(tp *TurnParams, credentials Credentials, failures int, streamFirst bool) bool {
-	if failures <= 0 || len(credentials.TurnURLs) == 0 {
-		return false
-	}
-	pathCount := len(credentials.TurnURLs)
-	if tp.Auto != nil {
-		paths := connectionPaths(sessionTURNCandidatesForAttempt(credentials.TurnURLs, 1, 0, tp, streamFirst), tp, tp.NoUDP)
-		pathCount = min(len(paths), connectionAttemptBudget)
-	}
-	return pathCount > 0 && failures%pathCount == 0
+	return 150 * time.Millisecond
 }
 
 // startPacer распределяет первичные подключения всех групп по общей шкале
@@ -448,7 +379,6 @@ func WorkerGroup(
 	ctx context.Context,
 	cancel context.CancelFunc,
 	groupID int,
-	hashIndex int,
 	tp *TurnParams,
 	peer *net.UDPAddr,
 	d *Dispatcher,
@@ -457,7 +387,6 @@ func WorkerGroup(
 	configCh chan<- string,
 	workerIDs []int,
 	requestedWorkers int,
-	hashFallback bool,
 	pauseFlag *int32,
 	deviceID, password, deviceInfo, transportSession string,
 	stats *Stats,
@@ -492,13 +421,9 @@ func WorkerGroup(
 			return
 		}
 	}
-	hashCandidates := workerHashCandidates(tp.Hashes, hashIndex, requestedWorkers, hashFallback)
-	selectedHash := 0
-	hash := hashCandidates[selectedHash]
-	log.Printf("[ГРУППА #%d] Запрос реквизитов подключения", groupID)
+	log.Printf("[ГРУППА #%d] Запрос гостевых реквизитов ВК Teams", groupID)
 
-	credStreamID := groupID * 100
-	fetchCredentials := func(candidateHash string) credentialFetchResult {
+	fetchCredentials := func() credentialFetchResult {
 		fetch := func() credentialFetchResult {
 			if tp.Auto != nil {
 				if err := tp.Auto.waitAvailable(ctx); err != nil {
@@ -506,30 +431,13 @@ func WorkerGroup(
 				}
 			}
 			return credentialRequests.fetch(ctx, func() (string, string, []string, error) {
-				return GetCreds(ctx, candidateHash, credStreamID)
+				return GetCreds(ctx, groupID)
 			})
 		}
-		if activeTeams != nil {
-			return retryTeamsCredentials(ctx, fetch, waitTeamsRetry)
-		}
-		return fetch()
+		return retryTeamsCredentials(ctx, fetch, waitTeamsRetry)
 	}
-	credentials := fetchCredentials(hash)
+	credentials := fetchCredentials()
 	user, pass, turnURLs, err := credentials.user, credentials.pass, credentials.turnURLs, credentials.err
-	for err != nil &&
-		selectedHash+1 < len(hashCandidates) &&
-		isHashFallbackCredentialError(err) {
-		selectedHash++
-		hash = hashCandidates[selectedHash]
-		log.Printf(
-			"[ГРУППА #%d] Текущий VK-хеш недоступен; пробуем резерв %d из %d",
-			groupID,
-			selectedHash+1,
-			len(hashCandidates),
-		)
-		credentials = fetchCredentials(hash)
-		user, pass, turnURLs, err = credentials.user, credentials.pass, credentials.turnURLs, credentials.err
-	}
 	if signalPrimaryCredentials != nil {
 		close(signalPrimaryCredentials)
 	}
@@ -539,41 +447,26 @@ func WorkerGroup(
 		return
 	}
 	if err != nil {
-		failedRetries := 0
 		for attempt := 2; err != nil; attempt++ {
 			if isTerminalGroupCredentialError(err) {
 				log.Printf("[ГРУППА #%d] Креды недоступны без восстановления: %v", groupID, err)
 				return
 			}
-			if failedRetries > 0 && selectedHash+1 < len(hashCandidates) &&
-				shouldRotateHashAfterRepeatedCredentialError(err) {
-				selectedHash++
-				hash = hashCandidates[selectedHash]
-				log.Printf(
-					"[ГРУППА #%d] Повтор текущего VK-хеша не помог; пробуем резерв %d из %d",
-					groupID,
-					selectedHash+1,
-					len(hashCandidates),
-				)
-				failedRetries = 0
-			}
-			delay := groupCredentialRetryDelay(err)
+			delay := groupCredentialRetryDelay()
 			log.Printf("[ГРУППА #%d] Креды пока не получены: повтор %d через %v", groupID, attempt, delay)
 			select {
 			case <-time.After(delay):
 			case <-ctx.Done():
 				return
 			}
-			credentials = fetchCredentials(hash)
+			credentials = fetchCredentials()
 			user, pass, turnURLs, err = credentials.user, credentials.pass, credentials.turnURLs, credentials.err
-			failedRetries++
 		}
 	}
 	credsState := newGroupCredentialsState(Credentials{
-		User:          user,
-		Pass:          pass,
-		TurnURLs:      turnURLs,
-		CacheStreamID: credStreamID,
+		User:     user,
+		Pass:     pass,
+		TurnURLs: turnURLs,
 	})
 
 	initialCreds, _ := credsState.snapshot()
@@ -601,65 +494,30 @@ func WorkerGroup(
 			return credentialRefreshNone
 		}
 
-		rotateForTurnFailure := hashFallback &&
-			len(hashCandidates) > 1 &&
-			strings.HasPrefix(strings.ToUpper(strings.TrimSpace(reason)), "TURN")
-		order := hashRefreshOrder(selectedHash, len(hashCandidates), rotateForTurnFailure)
-		var (
-			u             string
-			p             string
-			urls          []string
-			refreshErr    error
-			nextHashIndex = selectedHash
-		)
-		for attempt, candidateIndex := range order {
-			candidateHash := hashCandidates[candidateIndex]
-			if attempt > 0 || candidateIndex != selectedHash {
-				log.Printf(
-					"[ГРУППА #%d] Пробуем резервный VK-хеш %d из %d после ошибки TURN",
-					groupID,
-					candidateIndex+1,
-					len(hashCandidates),
-				)
-			}
-			if activeTeams != nil {
-				failed, _ := credsState.snapshot()
-				if err := activeTeams.rejectCredentials(ctx, credStreamID/100, failed.User, failed.Pass); err != nil {
-					reportTeamsFailure(err, credStreamID/100)
-					return credentialRefreshNone
-				}
-			} else {
-				getStreamCache(credStreamID).invalidate(credStreamID)
-			}
-			credentials := fetchCredentials(candidateHash)
-			u, p, urls, refreshErr = credentials.user, credentials.pass, credentials.turnURLs, credentials.err
-			if refreshErr == nil {
-				nextHashIndex = candidateIndex
-				break
-			}
-			if !isHashFallbackCredentialError(refreshErr) {
-				break
+		if activeTeams != nil {
+			failed, _ := credsState.snapshot()
+			if err := activeTeams.rejectCredentials(ctx, groupID, failed.User, failed.Pass); err != nil {
+				reportTeamsFailure(err, groupID)
+				return credentialRefreshNone
 			}
 		}
-		if refreshErr != nil {
-			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
+		credentials := fetchCredentials()
+		if credentials.err != nil {
+			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, credentials.err)
 			return credentialRefreshNone
 		}
-		selectedHash = nextHashIndex
-		hash = hashCandidates[selectedHash]
 
 		replaced := credsState.replaceIfCurrent(failedRevision, Credentials{
-			User:          u,
-			Pass:          p,
-			TurnURLs:      urls,
-			CacheStreamID: credStreamID,
+			User:     credentials.user,
+			Pass:     credentials.pass,
+			TurnURLs: credentials.turnURLs,
 		})
 		if !replaced {
 			log.Printf("[TURN] Креды уже заменены во время обновления, используем актуальные (%s)", reason)
 			return credentialRefreshSuperseded
 		}
 		lastCredRefresh.Store(time.Now().Unix())
-		log.Printf("[TURN] Креды обновлены после %s, TURN urls=%d", reason, len(urls))
+		log.Printf("[TURN] Креды обновлены после %s, TURN urls=%d", reason, len(credentials.turnURLs))
 		return credentialRefreshApplied
 	}
 
@@ -758,41 +616,19 @@ func WorkerGroup(
 					errStr := sessErr.Error()
 					errStrLower := strings.ToLower(errStr)
 
-					turnAllocAttrMissing := strings.Contains(errStrLower, "turn allocate") &&
-						strings.Contains(errStrLower, "attribute not found")
-					turnCredRefreshNeeded := turnAllocAttrMissing || isCredentialTURNError(sessErr)
-					if activeTeams != nil {
-						// Nonce/allocation/capacity errors need a TURN retry, not a
-						// new Teams guest or conversation.
-						turnAllocAttrMissing = false
-						turnCredRefreshNeeded = teamsTURNRequiresRenewal(sessErr)
-					}
+					turnCredRefreshNeeded := teamsTURNRequiresRenewal(sessErr)
 					turnCapacityLimited := isTURNCapacityError(sessErr)
 
-					if strings.Contains(errStrLower, "rate limit") ||
-						strings.Contains(errStrLower, "flood control") ||
-						strings.Contains(errStrLower, "ip mismatch") ||
-						strings.Contains(errStrLower, "error 29") {
-						errStr += " (ошибка со стороны ВК)"
-					}
-
-					if strings.Contains(errStr, "хеш мёртв") ||
-						strings.Contains(errStr, "FATAL_AUTH") || strings.Contains(errStr, "FATAL_TRANSPORT") {
+					if strings.Contains(errStr, "FATAL_AUTH") || strings.Contains(errStr, "FATAL_TRANSPORT") {
 						log.Printf("[ВОРКЕР #%d] Фатальная ошибка: %s", wid, errStr)
 						if strings.Contains(errStr, "FATAL_TRANSPORT") {
-							// Other groups may still be waiting for this group's
-							// configuration. An unsupported mode cannot recover by
-							// retrying workers, even without an Android log reader.
 							cancel()
 						}
 						return
 					}
 
 					attempt++
-					if turnAllocAttrMissing {
-						log.Printf("[ВОРКЕР #%d] [TURN] Allocate вернул неполный ответ, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
-						refreshResult = refreshCreds("TURN Allocate attribute-not-found", credsRevision)
-					} else if turnCredRefreshNeeded {
+					if turnCredRefreshNeeded {
 						log.Printf("[ВОРКЕР #%d] [TURN] Ошибка allocation/кредов, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
 						refreshResult = refreshCreds("TURN allocation error", credsRevision)
 					} else if turnCapacityLimited {
@@ -804,16 +640,6 @@ func WorkerGroup(
 							return
 						}
 						continue
-					} else if relayHandshakeFailed &&
-						hashFallback &&
-						len(hashCandidates) > 1 &&
-						shouldRotateRelayHash(tp, credsSnapshot, turnCandidateRetry, turnStreamFirst) {
-						log.Printf("[ВОРКЕР #%d] Ошибка (попытка %d): %s", wid, attempt, errStr)
-						log.Printf(
-							"[ВОРКЕР #%d] [TURN] Relay-пути текущего VK-хеша не ответили; пробуем резервный хеш",
-							wid,
-						)
-						refreshResult = refreshCreds("TURN relay handshake timeout", credsRevision)
 					} else {
 						log.Printf("[ВОРКЕР #%d] Ошибка (попытка %d): %s", wid, attempt, errStr)
 					}
@@ -854,103 +680,15 @@ func isTerminalGroupCredentialError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if authorizedVKNeedsAction(err) {
-		return true
-	}
 	var teams *teamsFailure
 	if errors.As(err, &teams) {
 		return !teamsCanRetry(err)
 	}
-	message := strings.ToUpper(err.Error())
-	return strings.Contains(message, "INVALID_JOIN_LINK") ||
-		strings.Contains(message, "ANON_BLOCKED") ||
-		strings.Contains(message, "CALL_FULL") ||
-		strings.Contains(message, "FATAL_AUTH")
+	return strings.Contains(strings.ToUpper(err.Error()), "FATAL_AUTH")
 }
 
-func isHashFallbackCredentialError(err error) bool {
-	if err == nil {
-		return false
-	}
-	message := strings.ToUpper(err.Error())
-	return strings.Contains(message, "INVALID_JOIN_LINK") ||
-		strings.Contains(message, "ANON_BLOCKED") ||
-		strings.Contains(message, "CALL_FULL")
-}
-
-func shouldRotateHashAfterRepeatedCredentialError(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || authorizedVKNeedsAction(err) {
-		return false
-	}
-	message := strings.ToUpper(err.Error())
-	return !strings.Contains(message, "CAPTCHA_WAIT_REQUIRED") &&
-		!strings.Contains(message, "FATAL_CAPTCHA") &&
-		!strings.Contains(message, "FLOOD") &&
-		!strings.Contains(message, "FATAL_AUTH")
-}
-
-func hashRefreshOrder(current, total int, rotate bool) []int {
-	if total <= 0 {
-		return nil
-	}
-	current = ((current % total) + total) % total
-	start := current
-	if rotate && total > 1 {
-		start = (current + 1) % total
-	}
-	order := make([]int, 0, total)
-	for offset := 0; offset < total; offset++ {
-		order = append(order, (start+offset)%total)
-	}
-	return order
-}
-
-func groupCredentialRetryDelay(err error) time.Duration {
-	if err != nil {
-		message := strings.ToUpper(err.Error())
-		if strings.Contains(message, "CAPTCHA_WAIT_REQUIRED") || strings.Contains(message, "FATAL_CAPTCHA") {
-			return 90 * time.Second
-		}
-	}
+func groupCredentialRetryDelay() time.Duration {
 	return time.Duration(20+rand.Intn(21)) * time.Second
-}
-
-// ParseHashes — парсит строку хешей
-func ParseHashes(raw string) []string {
-	var result []string
-	seen := make(map[string]struct{})
-	for _, h := range strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == ';' || r == '\n' || r == '\r' || r == '\t' || r == ' '
-	}) {
-		h = normalizeVKJoinHash(h)
-		if h != "" {
-			if _, exists := seen[h]; exists {
-				continue
-			}
-			seen[h] = struct{}{}
-			result = append(result, h)
-		}
-	}
-	return result
-}
-
-func normalizeVKJoinHash(input string) string {
-	s := strings.Trim(strings.TrimSpace(input), "<>\"'")
-	if s == "" {
-		return ""
-	}
-
-	lower := strings.ToLower(s)
-	if idx := strings.Index(lower, "/call/join/"); idx >= 0 {
-		s = s[idx+len("/call/join/"):]
-	} else if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-		return ""
-	}
-
-	if idx := strings.IndexAny(s, "?#/"); idx != -1 {
-		s = s[:idx]
-	}
-	return strings.Trim(strings.TrimSpace(s), "/")
 }
 
 // TurnParams — конфигурация TURN
@@ -960,7 +698,6 @@ type TurnParams struct {
 	Experiment  string
 	Host        string
 	Port        string
-	Hashes      []string
 	TLSFrontSNI string
 	Masque      *warpMasqueManager
 	WrapKey     []byte // Password-derived WRAP key (32 bytes), nil = disabled
@@ -968,8 +705,7 @@ type TurnParams struct {
 
 // Credentials — учетные данные TURN
 type Credentials struct {
-	User          string
-	Pass          string
-	TurnURLs      []string
-	CacheStreamID int
+	User     string
+	Pass     string
+	TurnURLs []string
 }

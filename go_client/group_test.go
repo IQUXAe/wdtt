@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,7 +12,7 @@ import (
 func TestStartPacerSchedulesMaximumPowerWithoutBurst(t *testing.T) {
 	const workerCount = 108
 	base := time.Unix(1_700_000_000, 0)
-	interval := workerStartInterval(4, false)
+	interval := workerStartInterval(false)
 	pacer := newStartPacer(interval)
 
 	for worker := 0; worker < workerCount; worker++ {
@@ -23,16 +22,11 @@ func TestStartPacerSchedulesMaximumPowerWithoutBurst(t *testing.T) {
 			t.Fatalf("worker %d scheduled at %v, want %v", worker+1, got, want)
 		}
 	}
-
-	lastStart := time.Duration(workerCount-1) * interval
-	if lastStart > 11*time.Second {
-		t.Fatalf("maximum-power startup window = %v, want at most 11s", lastStart)
-	}
 }
 
 func TestStartPacerDoesNotCatchUpWithBurstAfterIdle(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0)
-	interval := workerStartInterval(4, false)
+	interval := workerStartInterval(false)
 	pacer := newStartPacer(interval)
 	if got := pacer.reserve(base); !got.Equal(base) {
 		t.Fatalf("first start = %v, want immediate", got)
@@ -47,103 +41,12 @@ func TestStartPacerDoesNotCatchUpWithBurstAfterIdle(t *testing.T) {
 	}
 }
 
-func TestWorkerStartIntervalRespectsHashCountAndRtNetwork(t *testing.T) {
-	if got := workerStartInterval(1, false); got != 150*time.Millisecond {
-		t.Fatalf("one-hash interval = %v, want 150ms", got)
+func TestWorkerStartIntervalRespectsRtNetwork(t *testing.T) {
+	if got := workerStartInterval(false); got != 150*time.Millisecond {
+		t.Fatalf("regular interval = %v, want 150ms", got)
 	}
-	if got := workerStartInterval(2, false); got != 125*time.Millisecond {
-		t.Fatalf("two-hash interval = %v, want 125ms", got)
-	}
-	if got := workerStartInterval(4, false); got != 100*time.Millisecond {
-		t.Fatalf("four-hash interval = %v, want 100ms", got)
-	}
-	if got := workerStartInterval(4, true); got != 125*time.Millisecond {
+	if got := workerStartInterval(true); got != 125*time.Millisecond {
 		t.Fatalf("RT-network interval = %v, want 125ms", got)
-	}
-}
-
-func TestWorkerDistributionByHashUsesAllHashesWithoutOverloadingOne(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		workerCount int
-		hashCount   int
-		want        []int
-	}{
-		{name: "27 workers across four hashes", workerCount: 27, hashCount: 4, want: []int{9, 9, 9, 0}},
-		{name: "36 workers across four hashes", workerCount: 36, hashCount: 4, want: []int{9, 9, 9, 9}},
-		{name: "maximum workers across four hashes", workerCount: 108, hashCount: 4, want: []int{27, 27, 27, 27}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := workerDistributionByHash(tc.workerCount, tc.hashCount); !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("distribution = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestWorkerHashCandidatesPreferUnusedManagedProfileHashes(t *testing.T) {
-	hashes := []string{"hash-1", "hash-2", "hash-3", "hash-4"}
-
-	first := workerHashCandidates(hashes, 0, 18, true)
-	second := workerHashCandidates(hashes, 1, 18, true)
-	if !reflect.DeepEqual(first, []string{"hash-1", "hash-3", "hash-4", "hash-2"}) {
-		t.Fatalf("first group candidates = %v", first)
-	}
-	if !reflect.DeepEqual(second, []string{"hash-2", "hash-4", "hash-3", "hash-1"}) {
-		t.Fatalf("second group candidates = %v", second)
-	}
-	if first[1] == second[1] {
-		t.Fatalf("independent groups unexpectedly share first reserve: %v / %v", first, second)
-	}
-}
-
-func TestWorkerHashCandidatesCanDisableFallbackExplicitly(t *testing.T) {
-	hashes := []string{"hash-1", "hash-2", "hash-3", "hash-4"}
-	if got := workerHashCandidates(hashes, 1, 18, false); !reflect.DeepEqual(got, []string{"hash-2"}) {
-		t.Fatalf("ordinary profile candidates = %v", got)
-	}
-}
-
-func TestWorkerHashCandidatesCoverEveryWorkerAndHashLayout(t *testing.T) {
-	allHashes := []string{"hash-1", "hash-2", "hash-3", "hash-4"}
-	for hashCount := 1; hashCount <= len(allHashes); hashCount++ {
-		hashes := allHashes[:hashCount]
-		for workers := workersPerGroup; workers <= 108; workers += workersPerGroup {
-			groups := workers / workersPerGroup
-			for group := 0; group < groups; group++ {
-				candidates := workerHashCandidates(hashes, group, workers, true)
-				if len(candidates) != len(hashes) {
-					t.Fatalf("hashes=%d workers=%d group=%d candidates=%v", hashCount, workers, group, candidates)
-				}
-				seen := make(map[string]bool, len(candidates))
-				for _, candidate := range candidates {
-					seen[candidate] = true
-				}
-				if len(seen) != len(hashes) {
-					t.Fatalf("hashes=%d workers=%d group=%d does not cover all hashes: %v", hashCount, workers, group, candidates)
-				}
-				wantPrimary := hashes[group%len(hashes)]
-				if candidates[0] != wantPrimary {
-					t.Fatalf("hashes=%d workers=%d group=%d primary=%q, want %q", hashCount, workers, group, candidates[0], wantPrimary)
-				}
-			}
-		}
-	}
-}
-
-func TestRepeatedCredentialErrorRotatesOnlyWhenAnotherHashCanHelp(t *testing.T) {
-	if !shouldRotateHashAfterRepeatedCredentialError(errors.New("temporary provider error")) {
-		t.Fatal("ordinary repeated provider error did not allow a spare hash")
-	}
-	for _, err := range []error{
-		context.Canceled,
-		context.DeadlineExceeded,
-		errors.New("CAPTCHA_WAIT_REQUIRED"),
-		errors.New("VK FLOOD"),
-	} {
-		if shouldRotateHashAfterRepeatedCredentialError(err) {
-			t.Fatalf("unsafe retry rotation accepted for %v", err)
-		}
 	}
 }
 
@@ -231,46 +134,14 @@ func TestCredentialRequestGateWaitHonorsCancellation(t *testing.T) {
 }
 
 func TestTerminalGroupCredentialErrors(t *testing.T) {
-	for _, message := range []string{"INVALID_JOIN_LINK", "ANON_BLOCKED", "CALL_FULL", "FATAL_AUTH"} {
-		if !isTerminalGroupCredentialError(errors.New(message)) {
-			t.Fatalf("%q must be terminal", message)
-		}
+	if !isTerminalGroupCredentialError(errors.New("FATAL_AUTH")) {
+		t.Fatal("FATAL_AUTH must be terminal")
 	}
-	if isTerminalGroupCredentialError(errors.New("CAPTCHA_WAIT_REQUIRED")) {
-		t.Fatal("captcha wait must remain recoverable for an additional group")
+	if !isTerminalGroupCredentialError(&teamsFailure{Stage: "guest", Code: "RESPONSE"}) {
+		t.Fatal("non-retryable teams failure must be terminal")
 	}
-}
-
-func TestManagedHashFallbackUsesOnlyHashSpecificFailures(t *testing.T) {
-	for _, message := range []string{"INVALID_JOIN_LINK", "ANON_BLOCKED", "CALL_FULL"} {
-		if !isHashFallbackCredentialError(errors.New(message)) {
-			t.Fatalf("%q must try the next managed-profile hash", message)
-		}
-	}
-	for _, message := range []string{"CAPTCHA_WAIT_REQUIRED", "VK HTTPS timeout", "FATAL_AUTH"} {
-		if isHashFallbackCredentialError(errors.New(message)) {
-			t.Fatalf("%q must not fan out across all hashes", message)
-		}
-	}
-}
-
-func TestHashRefreshOrderRotatesReserveAfterTurnFailure(t *testing.T) {
-	got := hashRefreshOrder(0, 4, true)
-	want := []int{1, 2, 3, 0}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("rotated order = %v, want %v", got, want)
-	}
-
-	got = hashRefreshOrder(2, 4, false)
-	want = []int{2, 3, 0, 1}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("regular refresh order = %v, want %v", got, want)
-	}
-}
-
-func TestCaptchaCredentialRetryDelay(t *testing.T) {
-	if got := groupCredentialRetryDelay(errors.New("CAPTCHA_WAIT_REQUIRED")); got != 90*time.Second {
-		t.Fatalf("captcha retry delay = %v", got)
+	if isTerminalGroupCredentialError(&teamsFailure{Stage: "request", Code: "LIMIT"}) {
+		t.Fatal("retryable teams limit failure must not be terminal")
 	}
 }
 
@@ -499,45 +370,6 @@ func TestConfigFirstStartGateBlocksEveryWorkerExceptTheConfigWorker(t *testing.T
 			}
 		case <-time.After(time.Second):
 			t.Fatal("worker did not start after GETCONF")
-		}
-	}
-}
-
-func TestWebViewTimeoutOrdering(t *testing.T) {
-	if captchaAutoWebViewTimeout <= 18*time.Second {
-		t.Fatalf("Go auto timeout %v must exceed Android WebView timeout", captchaAutoWebViewTimeout)
-	}
-	if captchaManualWebViewTimeout <= 180*time.Second {
-		t.Fatalf("Go manual timeout %v must exceed Android WebView timeout", captchaManualWebViewTimeout)
-	}
-	if captchaSelectedWebViewTimeout <= 270*time.Second {
-		t.Fatalf("selected timeout %v must cover two auto attempts plus manual fallback", captchaSelectedWebViewTimeout)
-	}
-}
-
-func TestWorkerDistributionCoversEverySupportedWorkerAndHashCombination(t *testing.T) {
-	for workers := workersPerGroup; workers <= 108; workers += workersPerGroup {
-		for hashes := 1; hashes <= 4; hashes++ {
-			distribution := workerDistributionByHash(workers, hashes)
-			if len(distribution) != hashes {
-				t.Fatalf("workers=%d hashes=%d distribution=%v", workers, hashes, distribution)
-			}
-			total := 0
-			for _, count := range distribution {
-				if count%workersPerGroup != 0 {
-					t.Fatalf("group was split: workers=%d hashes=%d distribution=%v", workers, hashes, distribution)
-				}
-				total += count
-			}
-			if total != workers {
-				t.Fatalf("workers=%d hashes=%d distributed=%d", workers, hashes, total)
-			}
-		}
-	}
-	maximum := workerDistributionByHash(108, 4)
-	for index, count := range maximum {
-		if count != 27 {
-			t.Fatalf("four hashes do not cover all 108 workers: hash=%d distribution=%v", index+1, maximum)
 		}
 	}
 }

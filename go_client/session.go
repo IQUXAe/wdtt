@@ -436,9 +436,6 @@ func allocateTURNOnConn(
 
 	relay, err := tc.Allocate()
 	if err != nil {
-		if isAuthError(err) {
-			handleAuthError(creds.CacheStreamID, creds.User, creds.Pass)
-		}
 		errStr := err.Error()
 		if strings.Contains(errStr, "Quota") || strings.Contains(errStr, "486") {
 			tc.Close()
@@ -687,8 +684,6 @@ func RunSession(
 	}
 	defer relay.Close()
 
-	// Reset error count on successful allocation
-	getStreamCache(creds.CacheStreamID).errorCount.Store(0)
 	if onTURNAllocated != nil {
 		onTURNAllocated()
 	}

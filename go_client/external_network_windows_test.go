@@ -15,40 +15,12 @@ func (s testSocketControl) Write(func(uintptr) bool) error { panic("not used") }
 
 var _ syscall.RawConn = testSocketControl{}
 
-type forbiddenSocketControl struct{}
-
-func (forbiddenSocketControl) Control(func(uintptr)) error {
-	panic("hash check must use normal Windows routing")
-}
-func (forbiddenSocketControl) Read(func(uintptr) bool) error  { panic("not used") }
-func (forbiddenSocketControl) Write(func(uintptr) bool) error { panic("not used") }
-
-func TestWindowsHashCheckUsesCurrentNetworkWithoutChangingSocketInterface(t *testing.T) {
-	savedMode, savedResolver := hashCheckSystemNetwork, deviceSystemResolver
-	defer func() { hashCheckSystemNetwork, deviceSystemResolver = savedMode, savedResolver }()
-	if err := preparePlatformNetwork(true); err != nil {
-		t.Fatal(err)
-	}
-	if deviceSystemResolver != net.DefaultResolver {
-		t.Fatal("hash check replaced current Windows resolver")
-	}
-	for _, network := range []string{"tcp4", "tcp6", "udp4", "udp6"} {
-		if err := externalControl(network, "example.com:443", forbiddenSocketControl{}); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-func TestWindowsVpnStillRequiresPhysicalUnderlayAfterHashCheck(t *testing.T) {
-	savedMode, savedV4, savedResolver := hashCheckSystemNetwork, *underlayV4, deviceSystemResolver
-	defer func() { hashCheckSystemNetwork, *underlayV4, deviceSystemResolver = savedMode, savedV4, savedResolver }()
-	hashCheckSystemNetwork = true
+func TestWindowsVpnRequiresPhysicalUnderlay(t *testing.T) {
+	savedV4, savedResolver := *underlayV4, deviceSystemResolver
+	defer func() { *underlayV4, deviceSystemResolver = savedV4, savedResolver }()
 	*underlayV4 = 0
-	if err := preparePlatformNetwork(false); err == nil {
+	if err := preparePlatformNetwork(); err == nil {
 		t.Fatal("VPN accepted without physical underlay")
-	}
-	if hashCheckSystemNetwork {
-		t.Fatal("hash-check route escaped into VPN startup")
 	}
 }
 

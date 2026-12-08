@@ -583,9 +583,10 @@ func parseTeamsTURN(r map[string]json.RawMessage, serverDate, now time.Time) (Tu
 	if err != nil || lifetime <= 2*time.Minute || lifetime > 24*time.Hour {
 		return TurnCredentials{}, &teamsFailure{"turn", "RESPONSE"}
 	}
-	validated, err := validateAuthorizedVKTurn(authorizedVKReply{Username: user, Password: password, Addresses: addresses, Until: now.Add(lifetime).UnixMilli()}, now)
+	validated, err := validateTurnCredentials(user, password, addresses, lifetime)
 	if err != nil {
-		return TurnCredentials{}, &teamsFailure{"turn", "RESPONSE"}
+		return TurnCredentials{}, err
 	}
-	return TurnCredentials{Username: validated.Username, Password: validated.Password, ServerAddrs: validated.ServerAddrs, ExpiresAt: now.Add(lifetime - time.Minute)}, nil
+	validated.ExpiresAt = now.Add(lifetime - time.Minute)
+	return validated, nil
 }
