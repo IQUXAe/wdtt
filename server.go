@@ -16,13 +16,10 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/netip"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +27,7 @@ import (
 	"syscall"
 	"time"
 
-	"wdtt.local/pathprobe"
+	"wdtt.local/proto"
 
 	"crypto/cipher"
 
@@ -1852,7 +1849,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 		password := ""
 		deviceInfo := deviceInfoPayload{}
 		transportSession := ""
-		var workerRef []pathprobe.Worker
+		var workerRef []proto.Worker
 		if len(parts) > 0 {
 			clientPort = parts[0]
 		}
@@ -1869,7 +1866,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 			transportSession = strings.TrimSpace(parts[4])
 		}
 		if len(parts) > 5 {
-			ref, valid := pathprobe.ParseWorker(parts[5])
+			ref, valid := proto.ParseWorker(parts[5])
 			if !valid || transportSession == "" {
 				return
 			}
@@ -1999,7 +1996,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				authorized = true
 				snapshot := *dev
 				connDevice = &snapshot
-				configResponse = transportCapabilities() + buildClientConfig(keys.serverPublic, dev.PrivKey, dev.IP, clientPort)
+				configResponse = buildClientConfig(keys.serverPublic, dev.PrivKey, dev.IP, clientPort)
 			} else {
 				configResponse = "NOCONF"
 			}
@@ -2106,8 +2103,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 
 	// WDTT_MUX1 is sent by current clients before their first WireGuard packet.
 	// Older clients retain the independent-socket path unchanged.
-	useUplink := firstStr == adaptiveTransportHello && connDevice != nil
-	useMultipathRelay := (firstStr == multipathRelayHello || useUplink) && connDevice != nil
+	useMultipathRelay := firstStr == multipathRelayHello && connDevice != nil
 	var relay *deviceWGRelay
 	var relayAttachment *deviceWGAttachment
 	var wgConn net.Conn
@@ -2142,11 +2138,6 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 		upsertPeerInWG(wgDev, connDevice)
 	}
 
-	if useUplink {
-		if _, err := clientConn.Write([]byte(transportAck)); err != nil {
-			return
-		}
-	}
 	writeToWG := func(packet []byte) error {
 		if relay != nil {
 			return relay.writeFrom(relayAttachment, packet)
@@ -2168,11 +2159,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 	pctx, pcancel := context.WithCancel(ctx)
 	defer pcancel()
 	if relayAttachment != nil && relayAttachment.queue != nil {
-		mode := "standard"
-		if useUplink {
-			mode = "uplink"
-		}
-		go relayAttachment.queue.run(pctx, "server_downlink", mode)
+		go relayAttachment.queue.run(pctx, "server_downlink", "standard")
 	}
 	var clientWriteMu sync.Mutex
 	writeClientPacket := func(packet []byte) error {
@@ -2183,7 +2170,6 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 		clientConn.SetWriteDeadline(time.Time{})
 		return err
 	}
-	updateRelayGate := make(chan struct{}, 16)
 
 	if _, limited := accessIdentityExpiryUnix(identity); limited {
 		go func() {
@@ -2224,11 +2210,6 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 
 	var proxyWg sync.WaitGroup
 	proxyWg.Add(2)
-	var delivery uplinkReceipt
-	if useUplink {
-		proxyWg.Add(1)
-		go func() { defer proxyWg.Done(); delivery.run(pctx, writeClientPacket, pcancel) }()
-	}
 
 	// Клиент → WG
 	go func() {
@@ -2258,142 +2239,14 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				}
 				continue
 			}
-			framed := false
-			if useUplink {
-				kind, seq, payload, ok := pathprobe.Parse((*b)[:nn])
-				if ok {
-					if time.Since(lastAccessCheck) >= 5*time.Second {
-						if !accessIdentityIsActive(identity) {
-							return
-						}
-						lastAccessCheck = time.Now()
-					}
-					if runtimeLease.upload.wait(pctx, nn) != nil {
-						return
-					}
-					if !delivery.forward(kind, seq) {
-						continue
-					}
-					if len(payload) < 4 || payload[0] < 1 || payload[0] > 4 || payload[1] != 0 || payload[2] != 0 || payload[3] != 0 {
-						return
-					}
-					nn = copy(*b, payload)
-					framed = true
-				}
-			}
-			if requestID, ok := parseUpdateMetadataRequest((*b)[:nn]); ok {
-				if err := writeClientPacket([]byte(updateMetadataResponsePrefix + requestID + "|ACK|")); err != nil {
-					return
-				}
-				select {
-				case updateRelayGate <- struct{}{}:
-					go func() {
-						defer func() { <-updateRelayGate }()
-						requestCtx, requestCancel := context.WithTimeout(pctx, 10*time.Second)
-						defer requestCancel()
-						payload, fetchErr := cachedOfficialUpdateMetadata(requestCtx)
-						for _, frame := range encodeUpdateMetadataResponse(requestID, payload, fetchErr) {
-							if writeClientPacket(frame) != nil {
-								return
-							}
-						}
-					}()
-				default:
-					for _, frame := range encodeUpdateMetadataResponse(
-						requestID,
-						nil,
-						errors.New("проверка обновления уже выполняется"),
-					) {
-						if writeClientPacket(frame) != nil {
-							return
-						}
-					}
-				}
-				continue
-			}
-			if request, ok := parseOpaqueHTTPSRequest((*b)[:nn]); ok {
-				if err := writeClientPacket([]byte(opaqueHTTPSResponsePrefix + request.requestID + "|ACK|")); err != nil {
-					return
-				}
-				select {
-				case updateRelayGate <- struct{}{}:
-					go func() {
-						defer func() { <-updateRelayGate }()
-						requestCtx, requestCancel := context.WithTimeout(pctx, 10*time.Second)
-						defer requestCancel()
-						payload, relayErr := executeOpaqueHTTPSPost(requestCtx, request)
-						for _, frame := range encodeOpaqueHTTPSResponse(request.requestID, payload, relayErr) {
-							if writeClientPacket(frame) != nil {
-								return
-							}
-						}
-					}()
-				default:
-					for _, frame := range encodeOpaqueHTTPSResponse(
-						request.requestID,
-						nil,
-						errors.New("защищённый HTTPS-канал занят"),
-					) {
-						if writeClientPacket(frame) != nil {
-							return
-						}
-					}
-				}
-				continue
-			}
-			if request, ok := parseUpdateAPKChunkRequest((*b)[:nn]); ok {
-				if err := writeClientPacket([]byte(updateMetadataResponsePrefix + request.requestID + "|ACK|")); err != nil {
-					return
-				}
-				select {
-				case updateRelayGate <- struct{}{}:
-					go func() {
-						defer func() { <-updateRelayGate }()
-						requestCtx, requestCancel := context.WithTimeout(pctx, 3*time.Minute)
-						defer requestCancel()
-						payload, fetchErr := cachedOfficialUpdateAPKChunk(requestCtx, request)
-						if fetchErr == nil {
-							if writeClientPacket([]byte(updateAPKChunkResponsePrefix+request.requestID+"|READY|")) != nil {
-								return
-							}
-						}
-						for _, frame := range encodeUpdateAPKChunkResponse(request.requestID, payload, fetchErr) {
-							if err := runtimeLease.download.wait(pctx, len(frame)); err != nil {
-								return
-							}
-							if writeClientPacket(frame) != nil {
-								return
-							}
-							atomic.AddInt64(&totalBytesToClient, int64(len(frame)))
-							time.Sleep(100 * time.Microsecond)
-						}
-					}()
-				default:
-					for _, frame := range encodeUpdateAPKChunkResponse(
-						request.requestID,
-						nil,
-						errors.New("канал загрузки обновления занят"),
-					) {
-						if writeClientPacket(frame) != nil {
-							return
-						}
-					}
-				}
-				continue
-			}
 			if time.Since(lastAccessCheck) >= 5*time.Second {
 				if !accessIdentityIsActive(identity) {
 					return
 				}
 				lastAccessCheck = time.Now()
 			}
-			if useUplink && !framed {
+			if err := runtimeLease.upload.wait(pctx, nn); err != nil {
 				return
-			}
-			if !framed {
-				if err := runtimeLease.upload.wait(pctx, nn); err != nil {
-					return
-				}
 			}
 			if err := writeToWG((*b)[:nn]); err != nil {
 				return
@@ -2838,684 +2691,3 @@ func (c *wrapPacketConn) LocalAddr() net.Addr                { return c.inner.Lo
 func (c *wrapPacketConn) SetDeadline(t time.Time) error      { return c.inner.SetDeadline(t) }
 func (c *wrapPacketConn) SetReadDeadline(t time.Time) error  { return c.inner.SetReadDeadline(t) }
 func (c *wrapPacketConn) SetWriteDeadline(t time.Time) error { return c.inner.SetWriteDeadline(t) }
-
-const (
-	updateMetadataRequestPrefix  = "WDTT_UPDATE1|"
-	updateMetadataResponsePrefix = "WDTT_UPDATE1_RESULT|"
-	updateAPKChunkRequestPrefix  = "WDTT_UPDATE_APK1|"
-	updateAPKChunkResponsePrefix = "WDTT_UPDATE_APK1_RESULT|"
-	updateMetadataMaxBodyBytes   = 1024 * 1024
-	updateMetadataChunkBytes     = 700
-	updateMetadataCacheTTL       = 5 * time.Minute
-	updateAPKMaxBytes            = 200 * 1024 * 1024
-	updateAPKChunkMaxBytes       = 32 * 1024
-	updateAPKFrameBytes          = 1100
-	updateAPKCacheTTL            = 6 * time.Hour
-)
-
-var updateMetadataVersionPattern = regexp.MustCompile(`(?i)^v?(\d+)$`)
-
-type relayedUpdateAsset struct {
-	Name        string `json:"name"`
-	DownloadURL string `json:"download_url"`
-	SizeBytes   int64  `json:"size"`
-	Digest      string `json:"digest,omitempty"`
-}
-
-type relayedUpdateMetadata struct {
-	VersionTag string               `json:"version_tag"`
-	ReleaseURL string               `json:"release_url"`
-	Source     string               `json:"source"`
-	Assets     []relayedUpdateAsset `json:"assets,omitempty"`
-}
-
-type githubUpdateRelease struct {
-	TagName    string `json:"tag_name"`
-	HTMLURL    string `json:"html_url"`
-	Draft      bool   `json:"draft"`
-	Prerelease bool   `json:"prerelease"`
-	Assets     []struct {
-		Name               string `json:"name"`
-		BrowserDownloadURL string `json:"browser_download_url"`
-		Size               int64  `json:"size"`
-		Digest             string `json:"digest"`
-	} `json:"assets"`
-}
-
-type githubUpdateTag struct {
-	Name string `json:"name"`
-}
-
-var updateMetadataRelayCache = struct {
-	sync.Mutex
-	payload   []byte
-	expiresAt time.Time
-}{}
-
-var updateMetadataHTTPClient = &http.Client{Timeout: 8 * time.Second}
-
-type updateAPKChunkRequest struct {
-	requestID   string
-	offset      int64
-	length      int
-	size        int64
-	sha256      string
-	downloadURL string
-}
-
-var updateAPKRelayCache = struct {
-	sync.Mutex
-	path        string
-	downloadURL string
-	size        int64
-	sha256      string
-	expiresAt   time.Time
-}{}
-
-var updateAPKHTTPClient = &http.Client{
-	Timeout: 3 * time.Minute,
-	CheckRedirect: func(request *http.Request, via []*http.Request) error {
-		if len(via) >= 5 || !isTrustedUpdateRedirectURL(request.URL) {
-			return errors.New("GitHub перенаправил APK на недоверенный адрес")
-		}
-		return nil
-	},
-}
-
-func parseUpdateMetadataRequest(packet []byte) (string, bool) {
-	value := string(packet)
-	if !strings.HasPrefix(value, updateMetadataRequestPrefix) {
-		return "", false
-	}
-	requestID := strings.TrimPrefix(value, updateMetadataRequestPrefix)
-	if len(requestID) < 8 || len(requestID) > 64 {
-		return "", false
-	}
-	for _, char := range requestID {
-		if (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') ||
-			(char >= '0' && char <= '9') || char == '-' || char == '_' {
-			continue
-		}
-		return "", false
-	}
-	return requestID, true
-}
-
-func parseUpdateAPKChunkRequest(packet []byte) (updateAPKChunkRequest, bool) {
-	value := string(packet)
-	if !strings.HasPrefix(value, updateAPKChunkRequestPrefix) {
-		return updateAPKChunkRequest{}, false
-	}
-	parts := strings.SplitN(value, "|", 7)
-	if len(parts) != 7 {
-		return updateAPKChunkRequest{}, false
-	}
-	requestID := normalizeUpdateRelayRequestID(parts[1])
-	offset, offsetErr := strconv.ParseInt(parts[2], 10, 64)
-	length64, lengthErr := strconv.ParseInt(parts[3], 10, 32)
-	size, sizeErr := strconv.ParseInt(parts[4], 10, 64)
-	digest := strings.ToLower(parts[5])
-	decodedURL, decodeErr := base64.RawURLEncoding.DecodeString(parts[6])
-	request := updateAPKChunkRequest{
-		requestID:   requestID,
-		offset:      offset,
-		length:      int(length64),
-		size:        size,
-		sha256:      digest,
-		downloadURL: string(decodedURL),
-	}
-	validDigest := len(digest) == 64
-	if validDigest {
-		_, decodeErr := hex.DecodeString(digest)
-		validDigest = decodeErr == nil
-	}
-	if requestID == "" || offsetErr != nil || lengthErr != nil || sizeErr != nil || decodeErr != nil ||
-		offset < 0 || length64 < 1 || length64 > updateAPKChunkMaxBytes || size < 1 || size > updateAPKMaxBytes ||
-		offset >= size || int64(length64) > size-offset || !validDigest || !isOfficialUpdateAssetURL(request.downloadURL) {
-		return updateAPKChunkRequest{}, false
-	}
-	return request, true
-}
-
-func normalizeUpdateRelayRequestID(value string) string {
-	if len(value) < 8 || len(value) > 64 {
-		return ""
-	}
-	for _, char := range value {
-		if (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') ||
-			(char >= '0' && char <= '9') || char == '-' || char == '_' {
-			continue
-		}
-		return ""
-	}
-	return value
-}
-
-const (
-	opaqueHTTPSRequestPrefix    = "WDTT_HTTPS_POST1|"
-	opaqueHTTPSResponsePrefix   = "WDTT_HTTPS_POST1_RESULT|"
-	opaqueHTTPSMaxPayloadBytes  = 768
-	opaqueHTTPSMaxResponseBytes = 32 * 1024
-	opaqueHTTPSMaxPacketBytes   = 1400
-)
-
-type opaqueHTTPSRequest struct {
-	requestID string
-	url       string
-	payload   []byte
-}
-
-type opaqueHTTPSResponse struct {
-	Status   int    `json:"status"`
-	Body     string `json:"body"`
-	CodeHint string `json:"code_hint,omitempty"`
-}
-
-func parseOpaqueHTTPSRequest(packet []byte) (opaqueHTTPSRequest, bool) {
-	if len(packet) > opaqueHTTPSMaxPacketBytes {
-		return opaqueHTTPSRequest{}, false
-	}
-	value := string(packet)
-	if !strings.HasPrefix(value, opaqueHTTPSRequestPrefix) {
-		return opaqueHTTPSRequest{}, false
-	}
-	parts := strings.SplitN(value, "|", 4)
-	if len(parts) != 4 {
-		return opaqueHTTPSRequest{}, false
-	}
-	requestID := normalizeUpdateRelayRequestID(parts[1])
-	decodedURL, urlErr := base64.RawURLEncoding.DecodeString(parts[2])
-	payload, payloadErr := base64.RawURLEncoding.DecodeString(parts[3])
-	request := opaqueHTTPSRequest{
-		requestID: requestID,
-		url:       strings.TrimSpace(string(decodedURL)),
-		payload:   payload,
-	}
-	if requestID == "" || urlErr != nil || payloadErr != nil ||
-		len(request.url) < 12 || len(request.url) > 2048 ||
-		len(payload) == 0 || len(payload) > opaqueHTTPSMaxPayloadBytes || !json.Valid(payload) {
-		return opaqueHTTPSRequest{}, false
-	}
-	return request, true
-}
-
-func executeOpaqueHTTPSPost(ctx context.Context, request opaqueHTTPSRequest) ([]byte, error) {
-	target, addresses, err := validateOpaqueHTTPSTarget(ctx, request.url)
-	if err != nil {
-		return nil, err
-	}
-	dialer := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: -1}
-	transport := &http.Transport{
-		Proxy:                 nil,
-		DisableKeepAlives:     true,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 6 * time.Second,
-		DialContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
-			var lastErr error
-			for _, address := range addresses {
-				conn, dialErr := dialer.DialContext(
-					dialCtx,
-					network,
-					net.JoinHostPort(address.String(), "443"),
-				)
-				if dialErr == nil {
-					return conn, nil
-				}
-				lastErr = dialErr
-			}
-			return nil, lastErr
-		},
-	}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   9 * time.Second,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return errors.New("HTTPS-служба вернула перенаправление")
-		},
-	}
-	httpRequest, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPost,
-		target.String(),
-		bytes.NewReader(request.payload),
-	)
-	if err != nil {
-		return nil, errors.New("некорректный HTTPS-запрос")
-	}
-	httpRequest.Header.Set("Content-Type", "application/json; charset=utf-8")
-	httpRequest.Header.Set("Accept", "application/json")
-	response, err := client.Do(httpRequest)
-	if err != nil {
-		return nil, fmt.Errorf("HTTPS-служба не ответила: %w", err)
-	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, opaqueHTTPSMaxResponseBytes+1))
-	if err != nil {
-		return nil, errors.New("не удалось прочитать ответ HTTPS-службы")
-	}
-	if len(body) > opaqueHTTPSMaxResponseBytes {
-		return nil, errors.New("ответ HTTPS-службы слишком большой")
-	}
-	result, err := json.Marshal(opaqueHTTPSResponse{
-		Status: response.StatusCode,
-		Body:   string(body),
-		CodeHint: truncateOpaqueHTTPSValue(
-			strings.TrimSpace(response.Header.Get("X-WDTT-Access-Code")),
-			128,
-		),
-	})
-	if err != nil {
-		return nil, errors.New("не удалось подготовить ответ HTTPS-службы")
-	}
-	return result, nil
-}
-
-func truncateOpaqueHTTPSValue(value string, limit int) string {
-	if len(value) <= limit {
-		return value
-	}
-	return value[:limit]
-}
-
-func validateOpaqueHTTPSTarget(ctx context.Context, rawURL string) (*url.URL, []netip.Addr, error) {
-	target, err := url.ParseRequestURI(strings.TrimSpace(rawURL))
-	if err != nil || target.Scheme != "https" || target.Hostname() == "" ||
-		target.User != nil || target.RawQuery != "" || target.Fragment != "" ||
-		(target.Port() != "" && target.Port() != "443") || net.ParseIP(target.Hostname()) != nil {
-		return nil, nil, errors.New("разрешён только публичный HTTPS-адрес без перенаправлений")
-	}
-	host := strings.TrimSuffix(strings.ToLower(target.Hostname()), ".")
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") || !strings.Contains(host, ".") {
-		return nil, nil, errors.New("локальный HTTPS-адрес запрещён")
-	}
-	resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil || len(resolved) == 0 {
-		return nil, nil, errors.New("не удалось определить адрес HTTPS-службы")
-	}
-	addresses := make([]netip.Addr, 0, len(resolved))
-	for _, item := range resolved {
-		address, ok := netip.AddrFromSlice(item.IP)
-		if !ok || !isPublicOpaqueHTTPSAddress(address.Unmap()) {
-			return nil, nil, errors.New("HTTPS-служба разрешилась в непубличную сеть")
-		}
-		addresses = append(addresses, address.Unmap())
-	}
-	return target, addresses, nil
-}
-
-func isPublicOpaqueHTTPSAddress(address netip.Addr) bool {
-	if !address.IsValid() || !address.IsGlobalUnicast() || address.IsPrivate() ||
-		address.IsLoopback() || address.IsLinkLocalUnicast() || address.IsUnspecified() ||
-		address.IsMulticast() {
-		return false
-	}
-	for _, prefix := range []netip.Prefix{
-		netip.MustParsePrefix("100.64.0.0/10"),
-		netip.MustParsePrefix("192.0.0.0/24"),
-		netip.MustParsePrefix("198.18.0.0/15"),
-		netip.MustParsePrefix("2001:db8::/32"),
-	} {
-		if prefix.Contains(address) {
-			return false
-		}
-	}
-	return true
-}
-
-func encodeUpdateMetadataResponse(requestID string, payload []byte, fetchErr error) [][]byte {
-	return encodeControlResponse(updateMetadataResponsePrefix, requestID, payload, fetchErr)
-}
-
-func encodeOpaqueHTTPSResponse(requestID string, payload []byte, fetchErr error) [][]byte {
-	return encodeControlResponse(opaqueHTTPSResponsePrefix, requestID, payload, fetchErr)
-}
-
-func encodeControlResponse(responsePrefix, requestID string, payload []byte, fetchErr error) [][]byte {
-	if fetchErr != nil {
-		message := fetchErr.Error()
-		if len(message) > 240 {
-			message = message[:240]
-		}
-		encoded := base64.RawURLEncoding.EncodeToString([]byte(message))
-		return [][]byte{[]byte(responsePrefix + requestID + "|ERR|" + encoded)}
-	}
-	if len(payload) == 0 {
-		return [][]byte{[]byte(responsePrefix + requestID + "|ERR|empty")}
-	}
-	total := (len(payload) + updateMetadataChunkBytes - 1) / updateMetadataChunkBytes
-	frames := make([][]byte, 0, total)
-	for sequence, offset := 0, 0; offset < len(payload); sequence, offset = sequence+1, offset+updateMetadataChunkBytes {
-		end := offset + updateMetadataChunkBytes
-		if end > len(payload) {
-			end = len(payload)
-		}
-		encoded := base64.RawURLEncoding.EncodeToString(payload[offset:end])
-		frames = append(frames, []byte(fmt.Sprintf(
-			"%s%s|OK|%d|%d|%s",
-			responsePrefix,
-			requestID,
-			sequence,
-			total,
-			encoded,
-		)))
-	}
-	return frames
-}
-
-func encodeUpdateAPKChunkResponse(requestID string, payload []byte, fetchErr error) [][]byte {
-	if fetchErr != nil {
-		message := fetchErr.Error()
-		if len(message) > 240 {
-			message = message[:240]
-		}
-		encoded := base64.RawURLEncoding.EncodeToString([]byte(message))
-		return [][]byte{[]byte(updateAPKChunkResponsePrefix + requestID + "|ERR|" + encoded)}
-	}
-	if len(payload) == 0 || len(payload) > updateAPKChunkMaxBytes {
-		return [][]byte{[]byte(updateAPKChunkResponsePrefix + requestID + "|ERR|empty")}
-	}
-	total := (len(payload) + updateAPKFrameBytes - 1) / updateAPKFrameBytes
-	frames := make([][]byte, 0, total)
-	for sequence, offset := 0, 0; offset < len(payload); sequence, offset = sequence+1, offset+updateAPKFrameBytes {
-		end := offset + updateAPKFrameBytes
-		if end > len(payload) {
-			end = len(payload)
-		}
-		header := fmt.Sprintf("%s%s|OK|%d|%d|", updateAPKChunkResponsePrefix, requestID, sequence, total)
-		frame := make([]byte, 0, len(header)+end-offset)
-		frame = append(frame, header...)
-		frame = append(frame, payload[offset:end]...)
-		frames = append(frames, frame)
-	}
-	return frames
-}
-
-func cachedOfficialUpdateMetadata(ctx context.Context) ([]byte, error) {
-	updateMetadataRelayCache.Lock()
-	defer updateMetadataRelayCache.Unlock()
-	if len(updateMetadataRelayCache.payload) > 0 && time.Now().Before(updateMetadataRelayCache.expiresAt) {
-		return append([]byte(nil), updateMetadataRelayCache.payload...), nil
-	}
-	metadata, err := fetchOfficialUpdateMetadata(ctx, updateMetadataHTTPClient)
-	if err != nil {
-		return nil, err
-	}
-	payload, err := json.Marshal(metadata)
-	if err != nil {
-		return nil, err
-	}
-	updateMetadataRelayCache.payload = append(updateMetadataRelayCache.payload[:0], payload...)
-	updateMetadataRelayCache.expiresAt = time.Now().Add(updateMetadataCacheTTL)
-	return append([]byte(nil), payload...), nil
-}
-
-func cachedOfficialUpdateAPKChunk(ctx context.Context, request updateAPKChunkRequest) ([]byte, error) {
-	updateAPKRelayCache.Lock()
-	defer updateAPKRelayCache.Unlock()
-
-	cacheMatches := updateAPKRelayCache.path != "" &&
-		updateAPKRelayCache.downloadURL == request.downloadURL &&
-		updateAPKRelayCache.size == request.size &&
-		updateAPKRelayCache.sha256 == request.sha256 &&
-		time.Now().Before(updateAPKRelayCache.expiresAt)
-	if cacheMatches {
-		if info, err := os.Stat(updateAPKRelayCache.path); err == nil && info.Mode().IsRegular() && info.Size() == request.size {
-			return readUpdateAPKChunk(updateAPKRelayCache.path, request.offset, request.length)
-		}
-	}
-
-	newPath, err := downloadOfficialUpdateAPK(ctx, updateAPKHTTPClient, request)
-	if err != nil {
-		return nil, err
-	}
-	oldPath := updateAPKRelayCache.path
-	updateAPKRelayCache.path = newPath
-	updateAPKRelayCache.downloadURL = request.downloadURL
-	updateAPKRelayCache.size = request.size
-	updateAPKRelayCache.sha256 = request.sha256
-	updateAPKRelayCache.expiresAt = time.Now().Add(updateAPKCacheTTL)
-	if oldPath != "" && oldPath != newPath {
-		_ = os.Remove(oldPath)
-	}
-	return readUpdateAPKChunk(newPath, request.offset, request.length)
-}
-
-func downloadOfficialUpdateAPK(
-	ctx context.Context,
-	client *http.Client,
-	request updateAPKChunkRequest,
-) (resultPath string, resultErr error) {
-	if !isOfficialUpdateAssetURL(request.downloadURL) || request.size < 1 || request.size > updateAPKMaxBytes {
-		return "", errors.New("некорректные данные APK")
-	}
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, request.downloadURL, nil)
-	if err != nil {
-		return "", err
-	}
-	httpRequest.Header.Set("Accept", "application/vnd.android.package-archive,application/octet-stream")
-	httpRequest.Header.Set("User-Agent", "WDTT-Server/update-relay")
-	response, err := client.Do(httpRequest)
-	if err != nil {
-		return "", err
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode > 299 {
-		_, _ = io.CopyN(io.Discard, response.Body, 4096)
-		return "", fmt.Errorf("GitHub вернул HTTP %d при скачивании APK", response.StatusCode)
-	}
-	if response.ContentLength > 0 && response.ContentLength != request.size {
-		return "", errors.New("размер APK не совпал с данными выпуска")
-	}
-
-	temporary, err := os.CreateTemp("", "wdtt-update-*.apk")
-	if err != nil {
-		return "", err
-	}
-	resultPath = temporary.Name()
-	defer func() {
-		if closeErr := temporary.Close(); resultErr == nil && closeErr != nil {
-			resultErr = closeErr
-		}
-		if resultErr != nil {
-			_ = os.Remove(resultPath)
-			resultPath = ""
-		}
-	}()
-	if err := temporary.Chmod(0o600); err != nil {
-		return "", err
-	}
-	digest := sha256.New()
-	written, err := io.Copy(io.MultiWriter(temporary, digest), io.LimitReader(response.Body, request.size+1))
-	if err != nil {
-		return "", err
-	}
-	if written != request.size {
-		return "", errors.New("размер скачанного APK не совпал с данными выпуска")
-	}
-	if actual := hex.EncodeToString(digest.Sum(nil)); actual != request.sha256 {
-		return "", errors.New("SHA-256 скачанного APK не совпал с данными выпуска")
-	}
-	if err := temporary.Sync(); err != nil {
-		return "", err
-	}
-	return resultPath, nil
-}
-
-func readUpdateAPKChunk(path string, offset int64, length int) ([]byte, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	payload := make([]byte, length)
-	if _, err := file.ReadAt(payload, offset); err != nil {
-		return nil, err
-	}
-	return payload, nil
-}
-
-func isTrustedUpdateRedirectURL(value *url.URL) bool {
-	if value == nil || value.Scheme != "https" || value.User != nil || (value.Port() != "" && value.Port() != "443") {
-		return false
-	}
-	host := strings.ToLower(strings.TrimSuffix(value.Hostname(), "."))
-	return host == "objects.githubusercontent.com" ||
-		host == "release-assets.githubusercontent.com" ||
-		strings.HasSuffix(host, ".release-assets.githubusercontent.com")
-}
-
-func fetchOfficialUpdateMetadata(ctx context.Context, client *http.Client) (relayedUpdateMetadata, error) {
-	latestRelease, releaseErr := fetchLatestStableGitHubRelease(ctx, client)
-	latestTag, tagErr := fetchLatestGitHubTag(ctx, client)
-
-	var releaseMetadata *relayedUpdateMetadata
-	if releaseErr == nil {
-		converted := convertGitHubRelease(latestRelease)
-		releaseMetadata = &converted
-	}
-	if releaseMetadata == nil && latestTag == "" {
-		return relayedUpdateMetadata{}, errors.Join(releaseErr, tagErr)
-	}
-	if latestTag == "" {
-		return *releaseMetadata, nil
-	}
-	if releaseMetadata == nil || updateVersionNumber(releaseMetadata.VersionTag) < updateVersionNumber(latestTag) {
-		return relayedUpdateMetadata{
-			VersionTag: latestTag,
-			ReleaseURL: "https://github.com/Ivan4537/WDTT-Plus/tree/" + latestTag,
-			Source:     "tag",
-		}, nil
-	}
-	return *releaseMetadata, nil
-}
-
-func fetchLatestStableGitHubRelease(ctx context.Context, client *http.Client) (githubUpdateRelease, error) {
-	var releases []githubUpdateRelease
-	if err := fetchGitHubUpdateJSON(
-		ctx,
-		client,
-		"https://api.github.com/repos/Ivan4537/WDTT-Plus/releases?per_page=30",
-		&releases,
-	); err != nil {
-		return githubUpdateRelease{}, err
-	}
-	var best githubUpdateRelease
-	bestVersion := -1
-	for _, release := range releases {
-		version := updateVersionNumber(release.TagName)
-		if release.Draft || release.Prerelease || version < 0 || version <= bestVersion {
-			continue
-		}
-		best = release
-		bestVersion = version
-	}
-	if bestVersion < 0 {
-		return githubUpdateRelease{}, errors.New("GitHub не вернул стабильный выпуск")
-	}
-	return best, nil
-}
-
-func fetchLatestGitHubTag(ctx context.Context, client *http.Client) (string, error) {
-	var tags []githubUpdateTag
-	if err := fetchGitHubUpdateJSON(
-		ctx,
-		client,
-		"https://api.github.com/repos/Ivan4537/WDTT-Plus/tags?per_page=100",
-		&tags,
-	); err != nil {
-		return "", err
-	}
-	best := -1
-	for _, tag := range tags {
-		if version := updateVersionNumber(tag.Name); version > best {
-			best = version
-		}
-	}
-	if best < 0 {
-		return "", errors.New("GitHub не вернул подходящий тег")
-	}
-	return "v" + strconv.Itoa(best), nil
-}
-
-func fetchGitHubUpdateJSON(ctx context.Context, client *http.Client, rawURL string, target any) error {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return err
-	}
-	request.Header.Set("Accept", "application/vnd.github+json")
-	request.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	request.Header.Set("User-Agent", "WDTT-Server/update-relay")
-	response, err := client.Do(request)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode > 299 {
-		_, _ = io.CopyN(io.Discard, response.Body, 4096)
-		return fmt.Errorf("GitHub API вернул HTTP %d", response.StatusCode)
-	}
-	limited := io.LimitReader(response.Body, updateMetadataMaxBodyBytes+1)
-	payload, err := io.ReadAll(limited)
-	if err != nil {
-		return err
-	}
-	if len(payload) > updateMetadataMaxBodyBytes {
-		return errors.New("ответ GitHub превышает допустимый размер")
-	}
-	if err := json.Unmarshal(payload, target); err != nil {
-		return fmt.Errorf("некорректный ответ GitHub: %w", err)
-	}
-	return nil
-}
-
-func convertGitHubRelease(release githubUpdateRelease) relayedUpdateMetadata {
-	metadata := relayedUpdateMetadata{
-		VersionTag: normalizeUpdateVersionTag(release.TagName),
-		ReleaseURL: release.HTMLURL,
-		Source:     "release",
-	}
-	for _, asset := range release.Assets {
-		if len(metadata.Assets) >= 8 || !strings.HasSuffix(strings.ToLower(asset.Name), ".apk") {
-			continue
-		}
-		if !isOfficialUpdateAssetURL(asset.BrowserDownloadURL) {
-			continue
-		}
-		metadata.Assets = append(metadata.Assets, relayedUpdateAsset{
-			Name:        asset.Name,
-			DownloadURL: asset.BrowserDownloadURL,
-			SizeBytes:   asset.Size,
-			Digest:      asset.Digest,
-		})
-	}
-	return metadata
-}
-
-func isOfficialUpdateAssetURL(rawURL string) bool {
-	parsed, err := url.Parse(rawURL)
-	return err == nil && parsed.Scheme == "https" && parsed.Hostname() == "github.com" && parsed.User == nil &&
-		(parsed.Port() == "" || parsed.Port() == "443") && parsed.RawQuery == "" && parsed.Fragment == "" &&
-		strings.HasPrefix(parsed.EscapedPath(), "/Ivan4537/WDTT-Plus/releases/download/")
-}
-
-func updateVersionNumber(value string) int {
-	match := updateMetadataVersionPattern.FindStringSubmatch(strings.TrimSpace(value))
-	if len(match) != 2 {
-		return -1
-	}
-	version, err := strconv.Atoi(match[1])
-	if err != nil {
-		return -1
-	}
-	return version
-}
-
-func normalizeUpdateVersionTag(value string) string {
-	version := updateVersionNumber(value)
-	if version < 0 {
-		return ""
-	}
-	return "v" + strconv.Itoa(version)
-}

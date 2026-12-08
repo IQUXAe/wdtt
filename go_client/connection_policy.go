@@ -421,7 +421,7 @@ func (l *connectionLease) accept() bool {
 }
 
 func connectionPathFailure(err error) bool {
-	if errors.Is(err, errUplinkPathReplacement) || errors.Is(err, errWorkerWakeReauthentication) {
+	if errors.Is(err, errWorkerWakeReauthentication) {
 		return false
 	}
 	if _, limited := workerPolicyLimit(err); limited {
@@ -468,7 +468,7 @@ func (l *connectionLease) finish(err error, cancelled bool) {
 		a.pending--
 	}
 	if l.epoch == a.epoch && !cancelled && !l.interrupted && !a.sleeping && !a.blocked {
-		if errors.Is(err, errUplinkPathReplacement) || errors.Is(err, errWorkerWakeReauthentication) {
+		if errors.Is(err, errWorkerWakeReauthentication) {
 			a.notifyLocked()
 			return
 		}

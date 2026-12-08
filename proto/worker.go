@@ -1,4 +1,4 @@
-package pathprobe
+package proto
 
 import (
 	"fmt"
@@ -16,6 +16,7 @@ type Worker struct {
 
 func (w Worker) Valid() bool    { return w.Slot > 0 && w.Slot <= 4096 && w.Attempt > 0 }
 func (w Worker) String() string { return fmt.Sprintf("W1:%d:%d", w.Slot, w.Attempt) }
+
 func ParseWorker(s string) (Worker, bool) {
 	p := strings.Split(s, ":")
 	if len(p) != 3 || p[0] != "W1" {

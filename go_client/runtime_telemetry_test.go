@@ -66,11 +66,10 @@ func TestRuntimeServerVersionNeverGuessesLocalVersionAndDetectsConflict(t *testi
 	}
 }
 
-func TestRuntimeTelemetryUsesRegisteredWakeVerifiedUnmutedSlots(t *testing.T) {
+func TestRuntimeTelemetryUsesRegisteredWakeVerifiedSlots(t *testing.T) {
 	d := &Dispatcher{}
-	first, second, third := &WorkerSlot{}, &WorkerSlot{}, &WorkerSlot{uplink: &uplinkQuality{}}
-	third.uplink.muted.Store(true)
-	workers := []*WorkerSlot{first, second, third, nil}
+	first, second := &WorkerSlot{}, &WorkerSlot{}
+	workers := []*WorkerSlot{first, second, nil}
 	d.workers.Store(&workers)
 	d.serverVersion.observe("# WDTT_SERVER_VERSION=20")
 	check := func(want string) {
@@ -80,15 +79,15 @@ func TestRuntimeTelemetryUsesRegisteredWakeVerifiedUnmutedSlots(t *testing.T) {
 			t.Fatalf("telemetry=%s expected=%s", line, want)
 		}
 	}
-	check("RUNTIME_STATUS_V1|1|2000000000|9|3|2|20")
+	check("RUNTIME_STATUS_V1|1|2000000000|9|2|2|20")
 	d.wakeGeneration.Store(2)
 	first.WakeVerifiedGeneration.Store(2)
-	check("RUNTIME_STATUS_V1|1|2000000000|9|3|1|20")
+	check("RUNTIME_STATUS_V1|1|2000000000|9|2|1|20")
 	d.deviceSleeping.Store(true)
-	check("RUNTIME_STATUS_V1|1|2000000000|9|3|0|20")
+	check("RUNTIME_STATUS_V1|1|2000000000|9|2|0|20")
 	d.deviceSleeping.Store(false)
 	d.stalledUserTraffic.Store(true)
-	check("RUNTIME_STATUS_V1|1|2000000000|9|3|0|20")
+	check("RUNTIME_STATUS_V1|1|2000000000|9|2|0|20")
 	workers = []*WorkerSlot{first}
 	d.workers.Store(&workers)
 	d.stalledUserTraffic.Store(false)

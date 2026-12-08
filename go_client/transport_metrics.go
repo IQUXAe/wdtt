@@ -15,27 +15,6 @@ import (
 var transportMetricsEnabled bool
 var transportMetricIDs atomic.Uint64
 
-// These optional counters observe admission before the individual path queues.
-// A locally dropped datagram cannot appear in the remote delivery receipts.
-type uplinkIngressMetrics struct {
-	accepted, dropped, expired, dispatched atomic.Uint64
-	pacingWait                             transportHistogram
-}
-
-func (m *uplinkIngressMetrics) report(bulk chan timedDatagram) {
-	if !transportMetricsEnabled || bulk == nil {
-		return
-	}
-	b, _ := json.Marshal(map[string]any{
-		"side": "client_uplink_ingress", "at": time.Now().UTC().Format(time.RFC3339Nano),
-		"depth": len(bulk), "capacity": cap(bulk), "accepted": m.accepted.Load(),
-		"dropped": m.dropped.Load(), "dispatched": m.dispatched.Load(),
-		"expired":          m.expired.Load(),
-		"pacing_wait_bins": m.pacingWait.snapshot(),
-	})
-	fmt.Printf("TRANSPORT_METRIC|%s\n", b)
-}
-
 func (w *WorkerSlot) offerData(p []byte) bool {
 	if w.queue != nil {
 		return w.queue.offer(p)

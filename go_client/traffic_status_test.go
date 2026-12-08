@@ -113,8 +113,6 @@ func TestTrafficStatusKeepsRecoveryControlPacketsUsable(t *testing.T) {
 	tracker.blocked.Store(true)
 	tracker.uploadBlocked.Store(true)
 	for _, packet := range [][]byte{
-		[]byte(opaqueHTTPSRequestPrefix + "fixture"),
-		[]byte(updateMetadataRequestPrefix + "fixture"),
 		[]byte(trafficStatusPrefix + "1"), {keepaliveByte},
 	} {
 		if tracker.blocksPacket(packet) {
@@ -139,7 +137,7 @@ func TestDownloadQuotaDoesNotBlockUploadOrRecovery(t *testing.T) {
 	}
 	d.trafficStatus.request(time.Now().Add(trafficStatusPollInterval))
 	d.handleTrafficStatus([]byte(trafficStatusPrefix + "2|quota_upload_exhausted"))
-	if !d.trafficStatus.blocksPacket([]byte{4, 0, 0, 0, 1}) || d.trafficStatus.blocksPacket([]byte(opaqueHTTPSRequestPrefix+"fixture")) {
+	if !d.trafficStatus.blocksPacket([]byte{4, 0, 0, 0, 1}) || d.trafficStatus.blocksPacket([]byte{keepaliveByte}) {
 		t.Fatal("upload/control policy incorrect")
 	}
 }

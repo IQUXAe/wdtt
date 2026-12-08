@@ -93,8 +93,7 @@ func (d *Dispatcher) runtimeTelemetry(sequence uint64, sampledAt int64, requeste
 				continue
 			}
 			registered++
-			if !sleeping && !d.stalledUserTraffic.Load() && workerEligibleForWakeGeneration(worker, generation, false) &&
-				(worker.uplink == nil || !worker.uplink.muted.Load()) {
+			if !sleeping && !d.stalledUserTraffic.Load() && workerEligibleForWakeGeneration(worker, generation, false) {
 				eligible++
 			}
 		}

@@ -466,65 +466,6 @@ func main() {
 				}
 				transportLifecycleMu.Unlock()
 				log.Printf("[STDIN] Экран включён, отправлена немедленная проверка каналов")
-			case strings.HasPrefix(line, updateMetadataCommandPrefix):
-				requestID := normalizeUpdateMetadataRequestID(strings.TrimPrefix(line, updateMetadataCommandPrefix))
-				dispatcher := activeDispatcher.Load()
-				if requestID == "" || dispatcher == nil {
-					printUpdateMetadataResult(requestID, nil, errors.New("рабочий канал WDTT ещё не готов"))
-					continue
-				}
-				go func() {
-					requestCtx, requestCancel := context.WithTimeout(ctx, 9*time.Second)
-					defer requestCancel()
-					payload, requestErr := dispatcher.requestUpdateMetadata(requestCtx, requestID)
-					printUpdateMetadataResult(requestID, payload, requestErr)
-				}()
-			case strings.HasPrefix(line, updateAPKCommandPrefix):
-				command, commandErr := parseUpdateAPKDownloadCommand(line)
-				dispatcher := activeDispatcher.Load()
-				if commandErr != nil || dispatcher == nil {
-					if commandErr == nil {
-						commandErr = errors.New("рабочий канал WDTT ещё не готов")
-					}
-					printUpdateAPKResult(command.requestID, commandErr)
-					continue
-				}
-				go func() {
-					requestCtx, requestCancel := context.WithTimeout(ctx, 20*time.Minute)
-					defer requestCancel()
-					printUpdateAPKResult(command.requestID, dispatcher.downloadUpdateAPK(requestCtx, command))
-				}()
-			case strings.HasPrefix(line, opaqueHTTPSCommandPrefix):
-				command, commandErr := parseOpaqueHTTPSCommand(line)
-				dispatcher := activeDispatcher.Load()
-				if commandErr != nil || dispatcher == nil {
-					if commandErr == nil {
-						commandErr = errors.New("рабочий канал WDTT ещё не готов")
-					}
-					printOpaqueHTTPSResult(command.requestID, nil, commandErr)
-					continue
-				}
-				go func() {
-					requestCtx, requestCancel := context.WithTimeout(ctx, 10*time.Second)
-					defer requestCancel()
-					payload, requestErr := dispatcher.requestOpaqueHTTPS(requestCtx, command)
-					printOpaqueHTTPSResult(command.requestID, payload, requestErr)
-				}()
-			case strings.HasPrefix(line, deploySafeCommandPrefix):
-				command, commandErr := parseDeploySafeCommand(line)
-				dispatcher := activeDispatcher.Load()
-				if commandErr != nil || dispatcher == nil {
-					if commandErr == nil {
-						commandErr = errors.New("рабочий канал WDTT ещё не готов")
-					}
-					printDeploySafeResult(command.requestID, commandErr)
-					continue
-				}
-				go func() {
-					requestCtx, requestCancel := context.WithTimeout(ctx, 3*time.Minute)
-					defer requestCancel()
-					printDeploySafeResult(command.requestID, dispatcher.executeDeploySafe(requestCtx, command))
-				}()
 			case line == "STOP":
 				log.Printf("[STDIN] Команда STOP")
 				cancel()

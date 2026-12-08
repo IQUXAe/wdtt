@@ -12,7 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"wdtt.local/pathprobe"
+	"wdtt.local/proto"
 )
 
 const (
@@ -180,7 +180,7 @@ type accessRuntime struct {
 }
 
 type accessWorkerLease struct {
-	worker     pathprobe.Worker
+	worker     proto.Worker
 	retired    atomic.Bool
 	runtime    *accessRuntime
 	connection net.Conn
@@ -317,7 +317,7 @@ func acquireAccessWorkerForSession(
 	identity accessIdentity,
 	connection net.Conn,
 	deviceID, session string,
-	workerRef ...pathprobe.Worker,
+	workerRef ...proto.Worker,
 ) (*accessRuntime, *accessWorkerLease, func(), bool) {
 	deviceID = strings.TrimSpace(deviceID)
 	session = strings.TrimSpace(session)
@@ -326,7 +326,7 @@ func acquireAccessWorkerForSession(
 	}
 
 	staleConnections := make([]net.Conn, 0)
-	var ref pathprobe.Worker
+	var ref proto.Worker
 	if len(workerRef) > 0 {
 		ref = workerRef[0]
 		if !ref.Valid() {

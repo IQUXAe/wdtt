@@ -730,12 +730,6 @@ func WorkerGroup(
 						// and cached credentials; it is not a TURN/network failure.
 						continue
 					}
-					if errors.Is(sessErr, errUplinkPathReplacement) {
-						// Local delivery failure does not invalidate VK credentials.
-						// The dispatcher has already granted a bounded recovery permit.
-						turnCandidateRetry++
-						continue
-					}
 					relayHandshakeFailed := shouldRotateTurnCandidateAfterSessionError(sessErr)
 					if relayHandshakeFailed {
 						turnCandidateRetry++
@@ -802,7 +796,6 @@ func WorkerGroup(
 						log.Printf("[ВОРКЕР #%d] [TURN] Ошибка allocation/кредов, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
 						refreshResult = refreshCreds("TURN allocation error", credsRevision)
 					} else if turnCapacityLimited {
-						d.uplinkRecovery.capacityLimited(time.Now())
 						startedRound, round, waitErr := turnCapacityGate.wait(ctx, wid)
 						if startedRound {
 							log.Printf("[ВОРКЕР #%d] [TURN] Узел временно ограничил новые allocation; снижаем темп повторов (раунд %d), креды сохранены: %s", wid, round, errStr)

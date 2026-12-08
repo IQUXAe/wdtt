@@ -42,10 +42,8 @@ func putPktBuf(b []byte) {
 }
 
 const (
-	returnChBuf             = 384
-	deviceWakeHealthGrace   = 60 * time.Second
-	uplinkBulkQueueCapacity = 512
-	uplinkBulkQueueMaxAge   = 50 * time.Millisecond
+	returnChBuf           = 384
+	deviceWakeHealthGrace = 60 * time.Second
 
 	// chunkSize — количество последовательных пакетов, отправляемых в один worker
 	// перед переключением на следующий.
@@ -69,7 +67,6 @@ const (
 type WorkerSlot struct {
 	// Immutable transport family of this authenticated worker, never an endpoint.
 	pathKind  string
-	uplink    *uplinkQuality
 	queue     *transportQueue
 	ID        int
 	SendCh    chan []byte
@@ -86,31 +83,22 @@ type WorkerSlot struct {
 }
 
 type Dispatcher struct {
-	trafficStatus         trafficStatusTracker
-	serverVersion         runtimeServerVersion
-	workerAttempt         atomic.Uint64
-	negotiatedTransport   atomic.Uint32
-	uplinkBulk            chan timedDatagram
-	uplinkIngress         uplinkIngressMetrics
-	dispatchMu            sync.Mutex
-	uplinkRecovery        uplinkRecovery
-	uplinkPacing          *uplinkPacer
-	downlinkOrder         transportOrder
-	experiment            string
-	localConn             relayPacketIO
-	clientAddr            atomic.Pointer[net.Addr]
-	workers               atomic.Pointer[[]*WorkerSlot]
-	mu                    sync.Mutex // Используется только для записи
-	rrIndex               int
-	rrCount               int
-	ReturnCh              chan []byte
-	ctx                   context.Context
-	cancel                context.CancelFunc
-	wg                    sync.WaitGroup
-	stats                 *Stats
-	updateMetadataMu      sync.Mutex
-	updateMetadataWaiters map[string]*updateMetadataAssembly
-	updateRelayNext       atomic.Uint64
+	trafficStatus  trafficStatusTracker
+	serverVersion  runtimeServerVersion
+	workerAttempt  atomic.Uint64
+	dispatchMu     sync.Mutex
+	downlinkOrder  transportOrder
+	localConn      relayPacketIO
+	clientAddr     atomic.Pointer[net.Addr]
+	workers        atomic.Pointer[[]*WorkerSlot]
+	mu             sync.Mutex // Используется только для записи
+	rrIndex        int
+	rrCount        int
+	ReturnCh       chan []byte
+	ctx            context.Context
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
+	stats          *Stats
 	// firstUnansweredUserTxAt is global for the dispatcher because a reply may
 	// return through a different worker than the one that sent the request.
 	// Keeping the first (rather than latest) unanswered send also prevents a
@@ -126,28 +114,14 @@ type Dispatcher struct {
 	wakeHealthGraceUntil                atomic.Int64
 }
 
-func NewDispatcher(ctx context.Context, localConn relayPacketIO, stats *Stats, experiment ...string) *Dispatcher {
+func NewDispatcher(ctx context.Context, localConn relayPacketIO, stats *Stats, _ ...string) *Dispatcher {
 	dctx, dcancel := context.WithCancel(ctx)
-	mode := experimentStandard
-	if len(experiment) != 0 {
-		mode = experiment[0]
-	}
 	d := &Dispatcher{
-		experiment:            mode,
-		localConn:             localConn,
-		ReturnCh:              make(chan []byte, returnChBuf),
-		ctx:                   dctx,
-		cancel:                dcancel,
-		stats:                 stats,
-		updateMetadataWaiters: make(map[string]*updateMetadataAssembly),
-	}
-
-	if mode == experimentUplink || mode == experimentAuto {
-		d.uplinkPacing = newUplinkPacer()
-		d.uplinkBulk = make(chan timedDatagram, uplinkBulkQueueCapacity)
-		d.wg.Add(2)
-		go func() { defer d.wg.Done(); d.uplinkPacing.run(dctx) }()
-		go d.runUplinkBulk()
+		localConn: localConn,
+		ReturnCh:  make(chan []byte, returnChBuf),
+		ctx:       dctx,
+		cancel:    dcancel,
+		stats:     stats,
 	}
 
 	empty := make([]*WorkerSlot, 0)
@@ -168,7 +142,6 @@ func NewDispatcher(ctx context.Context, localConn relayPacketIO, stats *Stats, e
 					return
 				case <-t.C:
 					d.downlinkOrder.report("client_downlink")
-					d.uplinkIngress.report(d.uplinkBulk)
 				}
 			}
 		}()
@@ -189,9 +162,6 @@ func (d *Dispatcher) Register(w *WorkerSlot) {
 	copy(newWorkers, *oldWorkers)
 	newWorkers[len(*oldWorkers)] = w
 	d.workers.Store(&newWorkers)
-	if w.uplink != nil && d.uplinkPacing != nil {
-		d.uplinkPacing.registerPath(w.uplink)
-	}
 	d.mu.Unlock()
 	log.Printf("[ДИСП] Воркер #%d зарегистрирован (всего: %d)", w.ID, len(newWorkers))
 
@@ -214,9 +184,6 @@ func (d *Dispatcher) Unregister(slot *WorkerSlot) {
 		}
 	}
 	d.workers.Store(&newWorkers)
-	if slot.uplink != nil && d.uplinkPacing != nil {
-		d.uplinkPacing.unregisterPath(slot.uplink)
-	}
 	d.mu.Unlock()
 	log.Printf("[ДИСП] Воркер #%d отключён (осталось: %d)", slot.ID, len(newWorkers))
 	if generation := d.wakeGeneration.Load(); generation > 0 && !d.deviceSleeping.Load() {
@@ -385,9 +352,6 @@ func (d *Dispatcher) claimStalledUserTraffic(now time.Time, timeout time.Duratio
 // способность зависят от потерь, очередей и задержек отдельных путей.
 func (d *Dispatcher) readLoop() {
 	defer d.wg.Done()
-	if d.uplinkBulk != nil {
-		defer close(d.uplinkBulk)
-	}
 
 	for {
 		if err := d.ctx.Err(); err != nil {
@@ -413,70 +377,13 @@ func (d *Dispatcher) readLoop() {
 
 		d.clientAddr.Store(&addr)
 		d.stats.TotalBytesUp.Add(int64(n))
-
-		if d.usesUplink() && d.uplinkBulk != nil && n > 160 {
-			// Read and dispatch ACKs even while bulk pacing is waiting. Blocking
-			// this UDP reader would trap ACKs behind data in the socket buffer.
-			select {
-			case d.uplinkBulk <- timedDatagram{data: pkt, queued: time.Now()}:
-				if transportMetricsEnabled {
-					d.uplinkIngress.accepted.Add(1)
-				}
-			default:
-				if transportMetricsEnabled {
-					d.uplinkIngress.dropped.Add(1)
-				}
-				putPktBuf(pkt)
-			}
-		} else {
-			d.dispatchPacket(pkt)
-		}
-	}
-}
-
-func (d *Dispatcher) runUplinkBulk() {
-	defer d.wg.Done()
-	for queued := range d.uplinkBulk {
-		pkt := queued.data
-		// Absorb short local bursts without keeping a slow path's old bulk
-		// traffic queued indefinitely. ACKs still bypass this queue entirely.
-		if d.expireUplinkBulk(queued) {
-			continue
-		}
-		var started time.Time
-		if transportMetricsEnabled {
-			started = time.Now()
-		}
-		if d.uplinkPacing.wait(d.ctx, len(pkt)) != nil {
-			putPktBuf(pkt)
-			continue
-		}
-		if d.expireUplinkBulk(queued) {
-			continue
-		}
-		if transportMetricsEnabled {
-			d.uplinkIngress.pacingWait.observe(time.Since(started))
-			d.uplinkIngress.dispatched.Add(1)
-		}
 		d.dispatchPacket(pkt)
 	}
-}
-
-func (d *Dispatcher) expireUplinkBulk(queued timedDatagram) bool {
-	if time.Since(queued.queued) <= uplinkBulkQueueMaxAge {
-		return false
-	}
-	if transportMetricsEnabled {
-		d.uplinkIngress.expired.Add(1)
-	}
-	putPktBuf(queued.data)
-	return true
 }
 
 func (d *Dispatcher) dispatchPacket(pkt []byte) {
 	d.dispatchMu.Lock()
 	defer d.dispatchMu.Unlock()
-	n := len(pkt)
 	workersPtr := d.workers.Load()
 	if workersPtr == nil || len(*workersPtr) == 0 {
 		putPktBuf(pkt)
@@ -488,10 +395,6 @@ func (d *Dispatcher) dispatchPacket(pkt []byte) {
 	wakeGeneration := d.wakeGeneration.Load()
 	deviceSleeping := d.deviceSleeping.Load()
 
-	if d.usesUplink() {
-		ensureUplinkServiceFloor(ws, wakeGeneration, deviceSleeping)
-	}
-
 	sent := false
 	idx := d.rrIndex % nw
 
@@ -502,7 +405,7 @@ func (d *Dispatcher) dispatchPacket(pkt []byte) {
 	for offset := 0; offset < nw; offset++ {
 		candidateIdx := (idx + offset) % nw
 		candidate := ws[candidateIdx]
-		if !workerEligibleForWakeGeneration(candidate, wakeGeneration, deviceSleeping) || (n > 160 && candidate.uplink != nil && candidate.uplink.muted.Load()) {
+		if !workerEligibleForWakeGeneration(candidate, wakeGeneration, deviceSleeping) {
 			continue
 		}
 		if candidate.offerData(pkt) {

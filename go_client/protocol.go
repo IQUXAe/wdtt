@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"wdtt.local/pathprobe"
+	"wdtt.local/proto"
 )
 
 type workerPolicyLimitError struct {
@@ -67,7 +67,7 @@ func RequestConfig(
 	ctx context.Context,
 	conn net.Conn,
 	localPort, deviceID, password, deviceInfo, transportSession string,
-	worker ...pathprobe.Worker,
+	worker ...proto.Worker,
 ) (string, error) {
 	payload := fmt.Sprintf("GETCONF:%s|%s|%s", localPort, deviceID, password)
 	safeDeviceInfo := strings.ReplaceAll(strings.TrimSpace(deviceInfo), "|", " ")

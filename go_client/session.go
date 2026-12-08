@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"wdtt.local/pathprobe"
+	"wdtt.local/proto"
 
 	"github.com/cbeuw/connutil"
 	"github.com/pion/dtls/v3"
@@ -544,8 +544,6 @@ func RunSession(
 	turnCandidateRetry int,
 	onTURNAllocated func(),
 ) (delivered bool, sessionErr error) {
-	replacingUplink, recoveryComplete := d.uplinkRecovery.completion(sessionID)
-	defer recoveryComplete()
 	configDelivered := false
 	useWrap := len(tp.WrapKey) == wrapKeyLen
 
@@ -870,7 +868,6 @@ func RunSession(
 	})
 	defer stopDTLS()
 
-	transportMode := tp.Experiment
 	trafficStatusSupported := false
 	var configResponseGeneration uint64
 	// Запрос конфига
@@ -886,7 +883,7 @@ func RunSession(
 			password,
 			deviceInfo,
 			transportSession,
-			pathprobe.Worker{Slot: uint32(sessionID), Attempt: d.workerAttempt.Add(1)},
+			proto.Worker{Slot: uint32(sessionID), Attempt: d.workerAttempt.Add(1)},
 		)
 		if confErr != nil {
 			if _, limited := workerPolicyLimit(confErr); limited {
@@ -903,11 +900,10 @@ func RunSession(
 		}
 		configResponseGeneration = d.wakeGeneration.Load()
 		trafficStatusSupported = supportsTrafficStatus(conf)
-		transportMode = d.resolveTransport(conf)
 		if autoLease != nil {
 			autoLease.setStage("protocol")
 		}
-		if err := negotiateTransportExperiment(sessCtx, dtlsConn, conf, transportMode); err != nil {
+		if _, err := dtlsConn.Write([]byte(multipathRelayHello)); err != nil {
 			return false, err
 		}
 		if autoLease != nil {
@@ -960,34 +956,15 @@ func RunSession(
 		SleepCh:   make(chan struct{}, 1),
 		WakeAckCh: make(chan uint64, 1),
 	}
-	var uplinkReplacement atomic.Bool
 	var wakeReauthentication atomic.Bool
-	if transportMode == experimentUplink {
-		slot.uplink = &uplinkQuality{id: sessionID, pacer: d.uplinkPacing}
-		slot.uplink.sleeping = d.deviceSleeping.Load
-		slot.uplink.probeWait = d.uplinkPacing.probes.Wait
-		slot.uplink.replace = func() bool {
-			if !d.canReplaceUplink(sessionID) {
-				return false
-			}
-			uplinkReplacement.Store(true)
-			return true
-		}
-		if replacingUplink {
-			slot.uplink.muted.Store(true)
-			slot.uplink.probation.Store(true)
-		}
-	}
 	var measuredPackets <-chan timedDatagram
 	if transportMetricsEnabled {
 		slot.queue = newTransportQueue(workerSendBuf)
 		measuredPackets = slot.queue.items
-		go slot.queue.run(sessCtx, "client_uplink", transportMode)
+		go slot.queue.run(sessCtx, "client_uplink", experimentStandard)
 	}
 	d.Register(slot)
 	d.acknowledgeWorkerWake(slot, configResponseGeneration)
-	d.uplinkRecovery.registered(sessionID)
-	recoveryComplete()
 	defer d.Unregister(slot)
 
 	var lastServerRxAt atomic.Int64
@@ -1031,20 +1008,6 @@ func RunSession(
 		_ = dtlsConn.SetWriteDeadline(now.Add(5 * time.Second))
 		_, err := dtlsConn.Write(ping)
 		return err == nil
-	}
-
-	if slot.uplink != nil {
-		proxyWg.Add(1)
-		go func() {
-			defer proxyWg.Done()
-			slot.uplink.run(sessCtx, func(p []byte) error {
-				dtlsWriteMu.Lock()
-				defer dtlsWriteMu.Unlock()
-				_ = dtlsConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				_, err := dtlsConn.Write(p)
-				return err
-			}, sessCancel)
-		}()
 	}
 
 	// DTLS Keepalive: prevents TURN allocation timeout and DTLS idle disconnect
@@ -1139,7 +1102,6 @@ func RunSession(
 	go func() {
 		defer proxyWg.Done()
 		defer sessCancel()
-		var framedPacket []byte
 		for {
 			var pkt []byte
 			select {
@@ -1162,12 +1124,7 @@ func RunSession(
 			writeStarted := time.Now()
 			dtlsWriteMu.Lock()
 			_ = dtlsConn.SetWriteDeadline(time.Now().Add(sessionReadTimeout))
-			outgoing := pkt
-			if slot.uplink != nil && len(pkt) >= 4 && pkt[0] >= 1 && pkt[0] <= 4 && pkt[1] == 0 && pkt[2] == 0 && pkt[3] == 0 {
-				outgoing = slot.uplink.frame(framedPacket, pkt, pathprobe.Data)
-				framedPacket = outgoing[:0]
-			}
-			_, writeErr := dtlsConn.Write(outgoing)
+			_, writeErr := dtlsConn.Write(pkt)
 			dtlsWriteMu.Unlock()
 			if slot.queue != nil {
 				slot.queue.noteWrite(writeStarted, len(pkt), writeErr)
@@ -1243,14 +1200,6 @@ func RunSession(
 				putPktBuf(pkt)
 				continue
 			}
-			if slot.uplink != nil && slot.uplink.ack(pkt[:n], time.Now()) {
-				putPktBuf(pkt)
-				continue
-			}
-			if d.handleUpdateMetadataResponse(pkt[:n]) {
-				putPktBuf(pkt)
-				continue
-			}
 			if n >= 4 && pkt[0] >= 1 && pkt[0] <= 4 && pkt[1] == 0 && pkt[2] == 0 && pkt[3] == 0 {
 				generation := d.wakeGeneration.Load()
 				if generation > 0 {
@@ -1288,9 +1237,6 @@ func RunSession(
 	case maxWorkers := <-policyLimitCh:
 		return configDelivered, &workerPolicyLimitError{maxWorkers: maxWorkers}
 	default:
-	}
-	if uplinkReplacement.Load() {
-		return configDelivered, errUplinkPathReplacement
 	}
 	if wakeReauthentication.Load() {
 		return configDelivered, errWorkerWakeReauthentication
