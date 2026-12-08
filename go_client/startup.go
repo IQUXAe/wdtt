@@ -9,11 +9,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"wdtt.local/proto"
 )
 
 const startupConfigPrefix = "START_CONFIG|"
@@ -44,12 +48,70 @@ func outputWireGuardConfig(finalConf string) {
 }
 
 type nativeStartupSecrets struct {
-	ConnectionPassword string `json:"connection_password"`
-	SocksUsername      string `json:"socks_username,omitempty"`
-	SocksPassword      string `json:"socks_password,omitempty"`
-	TeamsStore         string `json:"teams_store,omitempty"`
-	TeamsKey           string `json:"teams_key,omitempty"`
-	TeamsRetryPending  bool   `json:"teams_retry_pending,omitempty"`
+	Link              string `json:"link,omitempty"`
+	ObfsKey           string `json:"obfs_key,omitempty"`
+	ServerPublicKey   string `json:"server_public_key,omitempty"`
+	ClientPrivateKey  string `json:"client_private_key,omitempty"`
+	ClientAddress     string `json:"client_address,omitempty"`
+	DNS               string `json:"dns,omitempty"`
+	MTU               int    `json:"mtu,omitempty"`
+	SocksUsername     string `json:"socks_username,omitempty"`
+	SocksPassword     string `json:"socks_password,omitempty"`
+	TeamsStore        string `json:"teams_store,omitempty"`
+	TeamsKey          string `json:"teams_key,omitempty"`
+	TeamsRetryPending bool   `json:"teams_retry_pending,omitempty"`
+}
+
+func resolveClientProfile(
+	linkFlag, peerFlag, obfsKeyFlag, serverPubFlag, clientPrivFlag, clientAddrFlag, dnsFlag string,
+	mtuFlag int,
+	secrets nativeStartupSecrets,
+) (proto.ClientProfile, error) {
+	var profile proto.ClientProfile
+	rawLink := strings.TrimSpace(secrets.Link)
+	if rawLink == "" {
+		rawLink = strings.TrimSpace(linkFlag)
+	}
+	if rawLink != "" {
+		parsed, err := proto.ParseLink(rawLink)
+		if err != nil {
+			return proto.ClientProfile{}, err
+		}
+		profile = parsed
+	}
+
+	if cleanPeer := strings.TrimSpace(peerFlag); cleanPeer != "" {
+		host, portText, err := net.SplitHostPort(cleanPeer)
+		if err != nil {
+			return proto.ClientProfile{}, fmt.Errorf("некорректный -peer %q: %w", cleanPeer, err)
+		}
+		port, err := strconv.Atoi(portText)
+		if err != nil || port < 1 || port > 65535 {
+			return proto.ClientProfile{}, fmt.Errorf("некорректный порт в -peer %q", cleanPeer)
+		}
+		profile.Host = host
+		profile.Port = port
+	}
+
+	overrideString := func(dst *string, secretVal, flagVal string) {
+		if s := strings.TrimSpace(secretVal); s != "" {
+			*dst = s
+		} else if f := strings.TrimSpace(flagVal); f != "" {
+			*dst = f
+		}
+	}
+	overrideString(&profile.ObfsKey, secrets.ObfsKey, obfsKeyFlag)
+	overrideString(&profile.ServerPublicKey, secrets.ServerPublicKey, serverPubFlag)
+	overrideString(&profile.ClientPrivateKey, secrets.ClientPrivateKey, clientPrivFlag)
+	overrideString(&profile.Address, secrets.ClientAddress, clientAddrFlag)
+	overrideString(&profile.DNS, secrets.DNS, dnsFlag)
+	if secrets.MTU > 0 {
+		profile.MTU = secrets.MTU
+	} else if mtuFlag > 0 {
+		profile.MTU = mtuFlag
+	}
+
+	return profile.Normalized()
 }
 
 type nativeStartupConfigResult struct {

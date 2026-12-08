@@ -136,28 +136,24 @@ func RunSession(
 	tp *TurnParams,
 	peer *net.UDPAddr,
 	d *Dispatcher,
-	localPort string,
-	getConfig bool,
-	configCh chan<- string,
-	requireConfig bool,
-	onConfigDelivered func(),
+	onReady func(),
 	sessionID int,
 	creds *Credentials,
-	deviceID, password, deviceInfo, transportSession string,
+	transportSession string,
 	stats *Stats,
 	preferTURNStream bool,
 	turnCandidateRetry int,
 	onTURNAllocated func(),
-) (delivered bool, sessionErr error) {
+) (sessionErr error) {
 	if len(tp.WrapKey) != proto.WrapKeyLen {
-		return false, fmt.Errorf("FATAL_AUTH: отсутствует WRAP-ключ")
+		return fmt.Errorf("FATAL_AUTH: отсутствует ObfsKey")
 	}
 	if len(creds.TurnURLs) == 0 {
-		return false, fmt.Errorf("нет TURN URL в учетных данных")
+		return fmt.Errorf("нет TURN URL в учетных данных")
 	}
 	candidates := sessionTURNCandidatesForAttempt(creds.TurnURLs, sessionID, turnCandidateRetry, tp, preferTURNStream)
 	if len(candidates) == 0 {
-		return false, fmt.Errorf("нет пригодных TURN URL в учетных данных")
+		return fmt.Errorf("нет пригодных TURN URL в учетных данных")
 	}
 
 	var autoLease *connectionLease
@@ -167,7 +163,7 @@ func RunSession(
 		var acquireErr error
 		autoLease, acquireErr = tp.Auto.acquire(ctx, connectionPaths(candidates, tp, tp.NoUDP))
 		if acquireErr != nil {
-			return false, acquireErr
+			return acquireErr
 		}
 		defer func() {
 			failure := sessionErr
@@ -181,7 +177,7 @@ func RunSession(
 		attemptCancel := func() { cancelCause(context.Canceled) }
 		autoLease.bind(attemptCancel)
 		defer attemptCancel()
-		// Includes Allocate, relay handshake, and authenticated registration.
+		// Includes Allocate, relay handshake, and authenticated hello.
 		budget := 30 * time.Second
 		if autoLease.path.masque != "" {
 			budget = 60 * time.Second
@@ -202,7 +198,7 @@ func RunSession(
 
 	sel, err := acquireSessionTURNRelay(ctx, candidates, tp, peer, creds, sessionID, preferTURNStream, autoLease)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer sel.relay.Close()
 
@@ -234,53 +230,35 @@ func RunSession(
 	obfsWrite := proto.NewObfsState()
 
 	if autoLease != nil {
-		autoLease.setStage("registration")
+		autoLease.setStage("hello")
 	}
-	conf, confErr := RequestConfig(
+	helloErr := SendHello(
 		sessCtx, sel.relay, peer, tp.WrapKey, obfsCfg, obfsWrite,
-		localPort, deviceID, password, deviceInfo, transportSession,
+		transportSession,
 		proto.Worker{Slot: uint32(sessionID), Attempt: d.workerAttempt.Add(1)},
 	)
-	if confErr != nil {
-		if _, limited := workerPolicyLimit(confErr); limited {
-			return false, confErr
+	if helloErr != nil {
+		errStr := helloErr.Error()
+		if strings.Contains(errStr, "FATAL_AUTH") || strings.Contains(errStr, "FATAL_TRANSPORT") || strings.Contains(errStr, "WRAP_AUTH_TIMEOUT") {
+			return helloErr
 		}
-		errStr := confErr.Error()
-		if strings.Contains(errStr, "FATAL_AUTH") || strings.Contains(errStr, "WRAP_AUTH_TIMEOUT") {
-			return false, confErr
-		}
-		return false, fmt.Errorf("регистрация нового подключения: %w", confErr)
+		return fmt.Errorf("подключение канала: %w", helloErr)
 	}
-	if conf == "" {
-		return false, fmt.Errorf("сервер ещё не выдал конфигурацию")
-	}
-	trafficStatusSupported := supportsTrafficStatus(conf)
 	if autoLease != nil {
 		if !startupTimer.Stop() || ctx.Err() != nil {
-			return false, context.DeadlineExceeded
+			return context.DeadlineExceeded
 		}
 		if !autoLease.accept() {
-			return false, context.Canceled
+			return context.Canceled
 		}
 		if sel.masque != "" {
 			tp.Masque.markPreferred(sel.masque)
 		}
 	}
-	log.Printf("[HEALTH] сервер ответил на запрос конфигурации")
+	log.Printf("[HEALTH] сервер ответил на приветствие")
 
-	configDelivered := false
-	if getConfig && configCh != nil {
-		select {
-		case configCh <- conf:
-			configDelivered = true
-			log.Printf("[ВОРКЕР #%d] Конфиг получен", sessionID)
-		default:
-			configDelivered = true
-			log.Printf("[ВОРКЕР #%d] Конфиг уже был доставлен другим воркером", sessionID)
-		}
-		if onConfigDelivered != nil {
-			onConfigDelivered()
-		}
+	if onReady != nil {
+		onReady()
 	}
 
 	stats.ActiveConnections.Add(1)
@@ -316,7 +294,6 @@ func RunSession(
 	var lastServerRxAt atomic.Int64
 	lastServerRxAt.Store(time.Now().UnixNano())
 	var wakeReauthentication atomic.Bool
-	policyLimitCh := make(chan int, 1)
 
 	var relayWriteMu sync.Mutex
 	wireWriteBuf := make([]byte, 0, readBufSize+proto.MaxWireOverhead)
@@ -352,30 +329,21 @@ func RunSession(
 
 	var proxyWg sync.WaitGroup
 	proxyWg.Add(5)
-	if trafficStatusSupported {
-		proxyWg.Add(1)
-		go runTrafficStatusLoop(sessCtx, sessCancel, &proxyWg, d, writeControl)
-	}
 	go runKeepaliveLoop(sessCtx, sessCancel, &proxyWg, writeKeepalive)
 	go runSessionWakeMonitor(sessCtx, sessCancel, &proxyWg, slot, sessionID, writeKeepalive, &wakeReauthentication)
 	go runSessionHealthMonitor(sessCtx, sessCancel, &proxyWg, d, slot, sessionID, &lastServerRxAt)
 	go runSessionSendLoop(sessCtx, sessCancel, &proxyWg, d, slot, sessionID, measuredPackets, writeData)
-	go runSessionRecvLoop(sessCtx, sessCancel, &proxyWg, d, slot, sessionID, sel.relay, tp.WrapKey, trafficStatusSupported, &lastServerRxAt, policyLimitCh)
+	go runSessionRecvLoop(sessCtx, sessCancel, &proxyWg, d, slot, sessionID, sel.relay, tp.WrapKey, &lastServerRxAt)
 
 	proxyWg.Wait()
 	sessCancel()
 	sessionWg.Wait()
 	log.Printf("[СЕССИЯ #%d] Завершена", sessionID)
 
-	select {
-	case maxWorkers := <-policyLimitCh:
-		return configDelivered, &workerPolicyLimitError{maxWorkers: maxWorkers}
-	default:
-	}
 	if wakeReauthentication.Load() {
-		return configDelivered, errWorkerWakeReauthentication
+		return errWorkerWakeReauthentication
 	}
-	return configDelivered, nil
+	return nil
 }
 
 func runTURNBindingLoop(ctx context.Context, wg *sync.WaitGroup, tc *turn.Client) {
@@ -388,31 +356,6 @@ func runTURNBindingLoop(ctx context.Context, wg *sync.WaitGroup, tc *turn.Client
 			return
 		case <-t.C:
 			tc.SendBindingRequest()
-		}
-	}
-}
-
-func runTrafficStatusLoop(
-	ctx context.Context,
-	cancel context.CancelFunc,
-	wg *sync.WaitGroup,
-	d *Dispatcher,
-	writeControl func([]byte, time.Duration) error,
-) {
-	defer wg.Done()
-	ticker := time.NewTicker(trafficStatusPollInterval)
-	defer ticker.Stop()
-	for {
-		if request := d.trafficStatus.request(time.Now()); request != "" {
-			if err := writeControl([]byte(request), 5*time.Second); err != nil {
-				cancel()
-				return
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
 		}
 	}
 }
@@ -455,7 +398,7 @@ func runSessionWakeMonitor(
 				log.Printf("[ВОРКЕР #%d] [HEALTH] канал не ответил на проверки после пробуждения, переподключаем только этот воркер", sessionID)
 			} else {
 				wakeReauthentication.Store(true)
-				log.Printf("[ВОРКЕР #%d] [WAKE_RECHECK] Ответ keepalive не подтверждён; проверяем этот канал новым запросом конфигурации", sessionID)
+				log.Printf("[ВОРКЕР #%d] [WAKE_RECHECK] Ответ keepalive не подтверждён; переподключаем канал с новым приветствием", sessionID)
 			}
 			cancel()
 		},
@@ -531,10 +474,6 @@ func runSessionSendLoop(
 			pkt = p
 		}
 		userTraffic := d.isUserPacket(pkt)
-		if d.trafficStatus.blocksPacket(pkt) {
-			putPktBuf(pkt)
-			continue
-		}
 		writeStarted := time.Now()
 		writeErr := writeData(pkt, sessionReadTimeout)
 		if slot.queue != nil {
@@ -560,9 +499,7 @@ func runSessionRecvLoop(
 	sessionID int,
 	relay net.PacketConn,
 	wrapKey []byte,
-	trafficStatusSupported bool,
 	lastServerRxAt *atomic.Int64,
-	policyLimitCh chan<- int,
 ) {
 	defer wg.Done()
 	defer cancel()
@@ -605,20 +542,6 @@ func runSessionRecvLoop(
 				continue
 			}
 			lastServerRxAt.Store(time.Now().UnixNano())
-			if trafficStatusSupported && d.handleTrafficStatus(pkt[:m]) {
-				putPktBuf(pkt)
-				continue
-			}
-			if _, policyErr := parseConfigResponse(string(pkt[:m])); policyErr != nil {
-				if maxWorkers, limited := workerPolicyLimit(policyErr); limited {
-					select {
-					case policyLimitCh <- maxWorkers:
-					default:
-					}
-					putPktBuf(pkt)
-					return
-				}
-			}
 			if m == 1 && pkt[0] == proto.KeepaliveByte {
 				noteKeepalivePong()
 			}

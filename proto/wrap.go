@@ -1,44 +1,58 @@
 package proto
 
 import (
-	"crypto/sha256"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-
-	"golang.org/x/crypto/hkdf"
+	"strings"
 )
 
 const (
-	// WrapKeyLen is the derived ChaCha20 key size in bytes.
+	// WrapKeyLen is the ChaCha20 / ChaCha20-Poly1305 obfuscation key size in bytes.
 	WrapKeyLen = 32
 	// WrapNonceLen is the 96-bit ChaCha20 / ChaCha20-Poly1305 nonce size.
 	WrapNonceLen = 12
 )
 
-// DeriveWrapKey derives a 32-byte session wrap key from the connection password.
-func DeriveWrapKey(password string) ([]byte, error) {
-	if password == "" {
-		return nil, errors.New("empty password")
+// GenerateObfsKey generates a random 32-byte key encoded as raw base64url.
+func GenerateObfsKey() (string, error) {
+	var raw [WrapKeyLen]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate obfs key: %w", err)
 	}
-	key := make([]byte, WrapKeyLen)
-	reader := hkdf.New(
-		sha256.New,
-		[]byte(password),
-		[]byte("WDTT-WRAP-v1"),
-		[]byte("rtp-obfs/chacha20poly1305"),
-	)
-	if _, err := io.ReadFull(reader, key); err != nil {
-		return nil, fmt.Errorf("derive wrap key: %w", err)
-	}
-	return key, nil
+	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
 }
 
-// WrapKeyID returns a short collision-resistant identifier for a password.
-func WrapKeyID(password string) string {
-	sum := sha256.Sum256([]byte("WDTT-WRAP-ID-v1\x00" + password))
-	return hex.EncodeToString(sum[:8])
+// ParseObfsKey decodes a 32-byte key from base64url/base64 (raw or padded) or hex.
+func ParseObfsKey(encoded string) ([]byte, error) {
+	clean := strings.TrimSpace(encoded)
+	if clean == "" {
+		return nil, errors.New("empty obfs key")
+	}
+
+	var (
+		decoded []byte
+		err     error
+	)
+	if len(clean) == hex.EncodedLen(WrapKeyLen) {
+		if decoded, err = hex.DecodeString(clean); err == nil && len(decoded) == WrapKeyLen {
+			return decoded, nil
+		}
+	}
+
+	for _, enc := range []*base64.Encoding{
+		base64.RawURLEncoding,
+		base64.URLEncoding,
+		base64.RawStdEncoding,
+		base64.StdEncoding,
+	} {
+		if decoded, err = enc.DecodeString(clean); err == nil && len(decoded) == WrapKeyLen {
+			return decoded, nil
+		}
+	}
+	return nil, errors.New("invalid obfs key: expected 32-byte base64 or hex")
 }
 
 // ZeroBytes clears sensitive key material in memory.

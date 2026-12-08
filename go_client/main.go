@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,15 +54,18 @@ func main() {
 	host := flag.String("turn", "", "переопределить IP TURN")
 	port := flag.String("port", "", "переопределить порт TURN")
 	listen := flag.String("listen", "127.0.0.1:9000", "локальный адрес")
-	peerAddr := flag.String("peer", "", "адрес:порт VPS сервера")
+	linkFlag := flag.String("link", "", "ссылка подключения wdtt://...")
+	peerAddr := flag.String("peer", "", "адрес:порт сервера (переопределяет хост из ссылки)")
+	obfsKeyFlag := flag.String("obfs-key", "", "ключ обфускации RTP (32 байта base64/hex)")
+	serverPubFlag := flag.String("server-pub", "", "публичный ключ WireGuard сервера")
+	clientPrivFlag := flag.String("client-priv", "", "приватный ключ WireGuard клиента")
+	clientAddrFlag := flag.String("client-addr", "", "IPv4 адрес клиента в туннеле (например 10.66.66.2/32)")
+	dnsFlag := flag.String("dns", "", "DNS для WireGuard (динамическая настройка клиента)")
+	mtuFlag := flag.Int("mtu", 0, "MTU для WireGuard (динамическая настройка клиента)")
 	numW := flag.Int("n", 24, "количество воркеров (кратно 9)")
-	configFirstStart := flag.Bool("config-first-start", false, "дождаться GETCONF перед запуском остальных воркеров")
 	experiment := flag.String("transport-experiment", experimentAuto, "transport compatibility: auto|standard")
 	metrics := flag.Bool("transport-metrics", false, "обезличенные метрики очередей и порядка пакетов")
-	deviceID := flag.String("device-id", "unknown", "уникальный ID устройства")
-	deviceInfo := flag.String("device-info", "", "JSON с безопасной информацией об устройстве")
 	transportSessionFlag := flag.String("transport-session", "", "поколение текущего запуска транспорта")
-	connPassword := flag.String("password", "", "пароль подключения")
 	vkTeams := flag.Bool("vk-teams", true, "гостевой доступ ВК Teams без аккаунта и хешей")
 	connectionUDPBackoff := flag.Int("connection-udp-backoff", 0, "пауза после недавнего отказа UDP, секунды")
 	turnStreamFirst := flag.Bool("turn-stream-first", false, "использовать только TURN/TLS, TURN/TCP и MASQUE HTTP/2")
@@ -95,7 +99,6 @@ func main() {
 				log.Fatal("[КЛИЕНТ] Некорректная конфигурация запуска из stdin")
 			}
 			startupSecrets = result.secrets
-			*connPassword = startupSecrets.ConnectionPassword
 		case <-time.After(10 * time.Second):
 			log.Fatal("[КЛИЕНТ] Конфигурация запуска из stdin не получена")
 		case <-ctx.Done():
@@ -129,6 +132,19 @@ func main() {
 		}
 	}
 
+	profile, err := resolveClientProfile(
+		*linkFlag, *peerAddr, *obfsKeyFlag, *serverPubFlag, *clientPrivFlag, *clientAddrFlag,
+		*dnsFlag, *mtuFlag, startupSecrets,
+	)
+	if err != nil {
+		log.Fatalf("[КЛИЕНТ] Некорректный профиль подключения: %v", err)
+	}
+	obfsKey, err := proto.ParseObfsKey(profile.ObfsKey)
+	if err != nil {
+		log.Fatalf("[КЛИЕНТ] Ошибка ключа обфускации: %v", err)
+	}
+	defer proto.ZeroBytes(obfsKey)
+
 	transportSession := normalizeTransportSession(*transportSessionFlag)
 	if transportSession == "" {
 		transportSession = newTransportSession()
@@ -149,7 +165,6 @@ func main() {
 		teamsStorePath = tempDir + string(os.PathSeparator) + "guest.enc"
 		teamsStoreKey = base64.RawURLEncoding.EncodeToString(rawKey[:])
 	}
-	var err error
 	activeTeams, err = newTeamsProvider(teamsStorePath, teamsStoreKey, startupSecrets.TeamsRetryPending)
 	if err != nil {
 		log.Fatal("[ВК Teams] Не удалось открыть защищённое хранилище")
@@ -169,10 +184,7 @@ func main() {
 		log.Printf("[TURN] Внешний TLS SNI=%s", normalizedTurnSNI)
 	}
 
-	if *peerAddr == "" {
-		log.Fatal("[КЛИЕНТ] Нужен -peer")
-	}
-	cleanPeerAddr := strings.TrimSpace(*peerAddr)
+	cleanPeerAddr := net.JoinHostPort(profile.Host, strconv.Itoa(profile.Port))
 	peerEndpoint, err := parsePeerEndpoint(cleanPeerAddr)
 	if err != nil {
 		log.Fatalf("[КЛИЕНТ] Ошибка адреса сервера: %v", err)
@@ -185,15 +197,6 @@ func main() {
 		log.Fatalf("[КЛИЕНТ] Не удалось определить адрес сервера: %v", err)
 	}
 
-	if *connPassword == "" {
-		log.Fatal("[КЛИЕНТ] Нужен -password: WRAP ключ теперь выводится из пароля подключения")
-	}
-	wrapKey, err := proto.DeriveWrapKey(*connPassword)
-	if err != nil {
-		log.Fatalf("[КЛИЕНТ] Ошибка WRAP ключа: %v", err)
-	}
-	defer proto.ZeroBytes(wrapKey)
-
 	if *numW > maxClientWorkers {
 		*numW = maxClientWorkers
 	}
@@ -201,7 +204,6 @@ func main() {
 		*numW = workersPerGroup
 	}
 	*numW = (*numW / workersPerGroup) * workersPerGroup
-	_ = configFirstStart
 
 	var masqueManager *warpMasqueManager
 	if *rtMasque {
@@ -232,7 +234,7 @@ func main() {
 		Port:        *port,
 		TLSFrontSNI: normalizedTurnSNI,
 		Masque:      masqueManager,
-		WrapKey:     wrapKey,
+		WrapKey:     obfsKey,
 		NoUDP:       *turnStreamFirst,
 		Auto:        lifecycle.controller.Load(),
 	}
@@ -255,15 +257,14 @@ func main() {
 		localPort = "9000"
 	}
 
+	wgConf := proto.BuildWireGuardConfig(profile, localPort)
 	numGroups := *numW / workersPerGroup
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
 	log.Printf("[КЛИЕНТ] Воркеров: %d (групп: %d, по %d)", *numW, numGroups, workersPerGroup)
 	log.Print("[КЛИЕНТ] ВК Teams: гостевой доступ; хеши и личный аккаунт не используются")
-	log.Printf("[КЛИЕНТ] Слушаю: %s | Пир: %s", *listen, cleanPeerAddr)
-	log.Printf("[КЛИЕНТ] Протокол: UDP")
-	log.Printf("[КЛИЕНТ] WRAP: ON (password HKDF + RTP obfs)")
-	log.Printf("[WRAP] Ключ выведен из пароля, активен режим RTP obfs (без двойного шифрования)")
-	log.Printf("[КЛИЕНТ] Идентификатор устройства инициализирован")
+	log.Printf("[КЛИЕНТ] Слушаю: %s | Пир: %s -> %s", *listen, cleanPeerAddr, peer.IP)
+	log.Printf("[КЛИЕНТ] WG: %s | DNS=%s | MTU=%d", profile.Address, profile.DNS, profile.MTU)
+	log.Printf("[КЛИЕНТ] WRAP: ON (static obfs key + RTP obfs)")
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
 
 	stats := NewStats()
@@ -284,19 +285,21 @@ func main() {
 	lifecycle.mu.Unlock()
 	defer disp.Shutdown()
 
-	configCh := make(chan string, 1)
-	configDone := make(chan struct{})
+	tunnelReadyCh := make(chan struct{})
+	var tunnelReadyOnce sync.Once
+	onTunnelReady := func() {
+		tunnelReadyOnce.Do(func() {
+			close(tunnelReadyCh)
+		})
+	}
+	tunnelDone := make(chan struct{})
 	go func() {
-		defer close(configDone)
+		defer close(tunnelDone)
 		select {
-		case rawConf, ok := <-configCh:
-			if !ok || rawConf == "" {
-				return
-			}
-			finalConf := ensureConfigMTU(rawConf)
+		case <-tunnelReadyCh:
 			if normalizedClientMode == "auto" || normalizedClientMode == "socks5" || normalizedClientMode == "http" {
 				runLocalProxyMode(
-					ctx, cancel, normalizedClientMode, finalConf,
+					ctx, cancel, normalizedClientMode, wgConf,
 					*proxyListen, *proxyExtraListen, *proxyAuth,
 					*socksListen, *socksUDP, *socksAuth,
 					*httpListen, *httpAuth, *proxyAllowedCIDR,
@@ -304,7 +307,7 @@ func main() {
 				)
 				return
 			}
-			outputWireGuardConfig(finalConf)
+			outputWireGuardConfig(wgConf)
 		case <-ctx.Done():
 		}
 	}()
@@ -323,8 +326,10 @@ func main() {
 		isFirst := g == 0
 		var waitForPrimary <-chan struct{}
 		var signalPrimary chan<- struct{}
+		var readyHook func()
 		if isFirst {
 			signalPrimary = primaryCredentialsReady
+			readyHook = onTunnelReady
 		} else {
 			waitForPrimary = primaryCredentialsReady
 		}
@@ -334,24 +339,19 @@ func main() {
 			ids[i] = workerIDCounter
 			workerIDCounter++
 		}
-		var cc chan<- string
-		if isFirst {
-			cc = configCh
-		}
 
 		wg.Add(1)
-		go func(groupID int, isFirstGroup bool, configChan chan<- string, workerIds []int, waitCh <-chan struct{}, sigCh chan<- struct{}) {
+		go func(groupID int, isFirstGroup bool, readyCb func(), workerIds []int, waitCh <-chan struct{}, sigCh chan<- struct{}) {
 			defer wg.Done()
-			WorkerGroup(ctx, cancel, groupID, tp, peer, disp, localPort,
-				isFirstGroup, configChan, workerIds, *numW, &lifecycle.pauseFlag,
-				*deviceID, *connPassword, *deviceInfo, transportSession, stats, *turnStreamFirst,
+			WorkerGroup(ctx, cancel, groupID, tp, peer, disp,
+				isFirstGroup, readyCb, workerIds, &lifecycle.pauseFlag,
+				transportSession, stats, *turnStreamFirst,
 				configStartGate, workerStarts, credentialRequests, waitCh, sigCh)
-		}(g+1, isFirst, cc, ids, waitForPrimary, signalPrimary)
+		}(g+1, isFirst, readyHook, ids, waitForPrimary, signalPrimary)
 	}
 
 	wg.Wait()
-	close(configCh)
-	<-configDone
+	<-tunnelDone
 	log.Println("[КЛИЕНТ] Все воркеры завершены")
 }
 
@@ -379,21 +379,6 @@ func bindLocalRelaySocket(ctx context.Context, listenAddr string) net.PacketConn
 	}
 	context.AfterFunc(ctx, func() { _ = localConn.Close() })
 	return localConn
-}
-
-func ensureConfigMTU(rawConf string) string {
-	if strings.Contains(rawConf, "MTU =") {
-		return rawConf
-	}
-	lines := strings.Split(rawConf, "\n")
-	newLines := make([]string, 0, len(lines)+1)
-	for _, line := range lines {
-		newLines = append(newLines, line)
-		if strings.TrimSpace(line) == "[Interface]" {
-			newLines = append(newLines, "MTU = 1280")
-		}
-	}
-	return strings.Join(newLines, "\n")
 }
 
 func runLocalProxyMode(

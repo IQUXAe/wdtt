@@ -93,8 +93,8 @@ func runWorkerWakeProbeLoop(
 				continue
 			}
 			if !slot.KeepaliveReplySeen.Load() {
-				// Without an observed pong, an idle old server cannot prove this
-				// socket on wake. Reauthenticate just this worker; the new GETCONF
+				// Without an observed pong, an idle server cannot prove this socket
+				// on wake. Reauthenticate just this worker; the new hello OK
 				// response verifies its replacement without a keepalive deadlock.
 				if onExpired != nil {
 					onExpired(generation)

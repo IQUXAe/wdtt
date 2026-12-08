@@ -102,7 +102,6 @@ type relayPacketIO interface {
 }
 
 type Dispatcher struct {
-	trafficStatus  trafficStatusTracker
 	workerAttempt  atomic.Uint64
 	dispatchMu     sync.Mutex
 	downlinkOrder  proto.TransportOrder
@@ -210,7 +209,7 @@ func (d *Dispatcher) Unregister(slot *WorkerSlot) {
 }
 
 func (d *Dispatcher) noteUserTrafficSent(now time.Time) {
-	if d.unansweredUserTrafficHealthDisabled.Load() || d.trafficStatus.blocked.Load() {
+	if d.unansweredUserTrafficHealthDisabled.Load() {
 		return
 	}
 	d.firstUnansweredUserTxAt.CompareAndSwap(0, now.UnixNano())
@@ -347,7 +346,7 @@ func (d *Dispatcher) shouldSuppressTransportHealth(now time.Time) bool {
 }
 
 func (d *Dispatcher) claimStalledUserTraffic(now time.Time, timeout time.Duration) (time.Duration, bool) {
-	if d.unansweredUserTrafficHealthDisabled.Load() || d.trafficStatus.blocked.Load() {
+	if d.unansweredUserTrafficHealthDisabled.Load() {
 		return 0, false
 	}
 	startedAt := d.firstUnansweredUserTxAt.Load()
@@ -388,10 +387,6 @@ func (d *Dispatcher) readLoop() {
 			continue
 		}
 		pkt = pkt[:n]
-		if d.trafficStatus.uploadBlocked.Load() {
-			putPktBuf(pkt)
-			continue
-		}
 
 		d.clientAddr.Store(&addr)
 		d.stats.TotalBytesUp.Add(int64(n))

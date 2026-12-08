@@ -86,9 +86,6 @@ func connectionPathFailure(err error) bool {
 	if errors.Is(err, errWorkerWakeReauthentication) {
 		return false
 	}
-	if _, limited := workerPolicyLimit(err); limited {
-		return false
-	}
 	if isCredentialTURNError(err) || isTURNCapacityError(err) {
 		return false
 	}
@@ -105,9 +102,6 @@ func connectionPathFailure(err error) bool {
 
 func connectionFailureReason(err error) string {
 	if !connectionPathFailure(err) {
-		if _, limited := workerPolicyLimit(err); limited {
-			return "limit"
-		}
 		if isTURNCapacityError(err) {
 			return "capacity"
 		}

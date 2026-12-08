@@ -4,6 +4,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"wdtt.local/proto"
 )
 
 func TestDeviceWGRelayKeepsStableSourceAndChunksRepliesAcrossPaths(t *testing.T) {
@@ -13,12 +15,12 @@ func TestDeviceWGRelayKeepsStableSourceAndChunksRepliesAcrossPaths(t *testing.T)
 	}
 	defer listener.Close()
 
-	relay, first, err := acquireDeviceWGRelay("test-device", listener.LocalAddr().String())
+	relay, first, err := acquireDeviceWGRelay("test-session-012345", listener.LocalAddr().String(), proto.Worker{Slot: 1, Attempt: 1}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer relay.release(first)
-	_, second, err := acquireDeviceWGRelay("test-device", listener.LocalAddr().String())
+	_, second, err := acquireDeviceWGRelay("test-session-012345", listener.LocalAddr().String(), proto.Worker{Slot: 2, Attempt: 1}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,5 +59,41 @@ func TestDeviceWGRelayKeepsStableSourceAndChunksRepliesAcrossPaths(t *testing.T)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("first scheduled path did not receive WireGuard reply")
+	}
+}
+
+func TestDeviceWGRelayRetiresOlderSlotAttemptAndRejectsStale(t *testing.T) {
+	listener, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	const sessionID = "test-slot-retire-0123"
+	relay, att1, err := acquireDeviceWGRelay(sessionID, listener.LocalAddr().String(), proto.Worker{Slot: 1, Attempt: 2}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Lower attempt for same slot must be rejected.
+	if _, _, err := acquireDeviceWGRelay(sessionID, listener.LocalAddr().String(), proto.Worker{Slot: 1, Attempt: 1}, nil); err == nil {
+		t.Fatal("accepted stale lower attempt")
+	}
+	// Duplicate active attempt for same slot must be rejected.
+	if _, _, err := acquireDeviceWGRelay(sessionID, listener.LocalAddr().String(), proto.Worker{Slot: 1, Attempt: 2}, nil); err == nil {
+		t.Fatal("accepted duplicate active attempt")
+	}
+
+	// Higher attempt retires previous attachment for the same slot.
+	relay2, att3, err := acquireDeviceWGRelay(sessionID, listener.LocalAddr().String(), proto.Worker{Slot: 1, Attempt: 3}, nil)
+	if err != nil {
+		t.Fatalf("acquire attempt 3: %v", err)
+	}
+	defer relay2.release(att3)
+	if !att1.isRetired() {
+		t.Fatal("older slot attachment was not retired")
+	}
+	if err := relay.writeFrom(att1, []byte("stale")); err == nil {
+		t.Fatal("retired attachment was allowed to write")
 	}
 }

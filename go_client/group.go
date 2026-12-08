@@ -11,56 +11,6 @@ import (
 	"time"
 )
 
-type workerPolicyRetryGate struct {
-	mu           sync.Mutex
-	blockedUntil time.Time
-	round        int
-}
-
-func workerPolicyRetryDelay(round int) time.Duration {
-	if round < 1 {
-		round = 1
-	}
-	delay := time.Duration(3+round*2) * time.Second
-	if delay > 15*time.Second {
-		return 15 * time.Second
-	}
-	return delay
-}
-
-func (g *workerPolicyRetryGate) wait(ctx context.Context, workerID int) (bool, int, error) {
-	g.mu.Lock()
-	now := time.Now()
-	startedRound := !now.Before(g.blockedUntil)
-	if startedRound {
-		g.round++
-		g.blockedUntil = now.Add(workerPolicyRetryDelay(g.round))
-	}
-	round := g.round
-	retryAt := g.blockedUntil.Add(time.Duration(workerID%workersPerGroup) * 250 * time.Millisecond)
-	g.mu.Unlock()
-
-	wait := time.Until(retryAt)
-	if wait <= 0 {
-		return startedRound, round, nil
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return startedRound, round, nil
-	case <-ctx.Done():
-		return startedRound, round, ctx.Err()
-	}
-}
-
-func (g *workerPolicyRetryGate) reset() {
-	g.mu.Lock()
-	g.blockedUntil = time.Time{}
-	g.round = 0
-	g.mu.Unlock()
-}
-
 type turnCapacityRetryGate struct {
 	mu           sync.Mutex
 	blockedUntil time.Time
@@ -127,8 +77,8 @@ func newConfigFirstStartGate(enabled bool) *configFirstStartGate {
 	return gate
 }
 
-func (g *configFirstStartGate) wait(ctx context.Context, configWorker bool) error {
-	if g == nil || !g.enabled || configWorker {
+func (g *configFirstStartGate) wait(ctx context.Context, primaryWorker bool) error {
+	if g == nil || !g.enabled || primaryWorker {
 		return nil
 	}
 	select {
@@ -156,13 +106,11 @@ func WorkerGroup(
 	tp *TurnParams,
 	peer *net.UDPAddr,
 	d *Dispatcher,
-	localPort string,
-	getConfig bool,
-	configCh chan<- string,
+	isFirstGroup bool,
+	onTunnelReady func(),
 	workerIDs []int,
-	requestedWorkers int,
 	pauseFlag *int32,
-	deviceID, password, deviceInfo, transportSession string,
+	transportSession string,
 	stats *Stats,
 	turnStreamFirst bool,
 	configStartGate *configFirstStartGate,
@@ -171,10 +119,6 @@ func WorkerGroup(
 	waitForPrimaryCredentials <-chan struct{},
 	signalPrimaryCredentials chan<- struct{},
 ) {
-	var configSent int32
-	if !getConfig {
-		configSent = 1
-	}
 	for atomic.LoadInt32(pauseFlag) != 0 {
 		if ctx.Err() != nil {
 			return
@@ -190,7 +134,7 @@ func WorkerGroup(
 	}
 
 	if tp.Auto != nil {
-		if err := configStartGate.wait(ctx, getConfig); err != nil {
+		if err := configStartGate.wait(ctx, isFirstGroup); err != nil {
 			return
 		}
 	}
@@ -214,7 +158,7 @@ func WorkerGroup(
 	if signalPrimaryCredentials != nil {
 		close(signalPrimaryCredentials)
 	}
-	if err != nil && getConfig {
+	if err != nil && isFirstGroup {
 		log.Printf("[ГРУППА #%d] Стартовые креды не получены: %v; завершаем запуск для чистого повтора", groupID, err)
 		cancel()
 		return
@@ -245,12 +189,11 @@ func WorkerGroup(
 	initialCreds, _ := credsState.snapshot()
 	log.Printf("[ГРУППА #%d] Креды OK, TURN: %v, %d воркеров", groupID, initialCreds.TurnURLs, len(workerIDs))
 
-	var configRequestInFlight int32
 	var wg sync.WaitGroup
 	var refreshMu sync.Mutex
 	var lastCredRefresh atomic.Int64
-	var policyRetryGate workerPolicyRetryGate
 	var turnCapacityGate turnCapacityRetryGate
+	var primaryReadyOnce sync.Once
 
 	refreshCreds := func(reason string, failedRevision uint64) credentialRefreshResult {
 		refreshMu.Lock()
@@ -299,14 +242,27 @@ func WorkerGroup(
 		go func(workerIndex, wid int) {
 			defer wg.Done()
 
-			if err := configStartGate.wait(ctx, getConfig && workerIndex == 0); err != nil {
+			isPrimary := isFirstGroup && workerIndex == 0
+			if err := configStartGate.wait(ctx, isPrimary); err != nil {
 				return
 			}
 			if err := workerStarts.wait(ctx); err != nil {
 				return
 			}
 
-			shouldGetConfig := getConfig
+			var onReady func()
+			if isPrimary {
+				onReady = func() {
+					primaryReadyOnce.Do(func() {
+						if onTunnelReady != nil {
+							onTunnelReady()
+						}
+						configStartGate.release()
+						log.Printf("[ГРУППА #%d] Основной канал подтверждён; запускаем остальные воркеры", groupID)
+					})
+				}
+			}
+
 			attempt := 0
 			turnCandidateRetry := 0
 
@@ -315,40 +271,11 @@ func WorkerGroup(
 					return
 				}
 
-				getConf := false
-				if shouldGetConfig && atomic.LoadInt32(&configSent) == 0 {
-					getConf = atomic.CompareAndSwapInt32(&configRequestInFlight, 0, 1)
-				}
-				var cc chan<- string
-				if getConf {
-					cc = configCh
-				}
-				requireConfig := configStartGate.enabled && getConf
-				var onConfigDelivered func()
-				if requireConfig {
-					onConfigDelivered = func() {
-						atomic.StoreInt32(&configSent, 1)
-						configStartGate.release()
-						log.Printf("[ГРУППА #%d] Новое подключение зарегистрировано; запускаем остальные воркеры", groupID)
-					}
-				}
-
 				credsSnapshot, credsRevision := credsState.snapshot()
-
-				configDelivered, sessErr := RunSession(ctx, tp, peer, d, localPort,
-					getConf, cc, requireConfig, onConfigDelivered, wid, &credsSnapshot,
-					deviceID, password, deviceInfo,
+				sessErr := RunSession(ctx, tp, peer, d, onReady, wid, &credsSnapshot,
 					transportSession, stats, turnStreamFirst, turnCandidateRetry,
 					turnCapacityGate.reset)
 				refreshResult := credentialRefreshNone
-
-				if getConf {
-					if configDelivered {
-						atomic.StoreInt32(&configSent, 1)
-					} else {
-						atomic.StoreInt32(&configRequestInFlight, 0)
-					}
-				}
 
 				if sessErr != nil {
 					if ctx.Err() != nil {
@@ -360,27 +287,6 @@ func WorkerGroup(
 					if shouldRotateTurnCandidateAfterSessionError(sessErr) {
 						turnCandidateRetry++
 					}
-					if maxWorkers, limited := workerPolicyLimit(sessErr); limited {
-						if shouldRetryWorkerPolicy(maxWorkers, requestedWorkers) {
-							startedRound, round, waitErr := policyRetryGate.wait(ctx, wid)
-							if startedRound && (round == 1 || round%6 == 0) {
-								log.Printf(
-									"[МОЩНОСТЬ] Лимит временно занят другими потоками этого доступа (максимум: %d); повторяем подключение",
-									maxWorkers,
-								)
-							}
-							if waitErr != nil {
-								return
-							}
-							continue
-						}
-						log.Printf(
-							"[МОЩНОСТЬ] Сервер остановил лишний поток согласно ограничению доступа (максимум: %d)",
-							maxWorkers,
-						)
-						return
-					}
-					policyRetryGate.reset()
 					errStr := sessErr.Error()
 					errStrLower := strings.ToLower(errStr)
 

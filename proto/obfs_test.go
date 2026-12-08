@@ -2,42 +2,66 @@ package proto
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"testing"
 )
 
-func TestDeriveWrapKeyIsDeterministicAndUniquePerPassword(t *testing.T) {
-	k1, err := DeriveWrapKey("alpha-secret")
+func testObfsKey(t *testing.T, label string) []byte {
+	t.Helper()
+	raw, err := GenerateObfsKey()
+	if err != nil {
+		t.Fatalf("%s: GenerateObfsKey: %v", label, err)
+	}
+	key, err := ParseObfsKey(raw)
+	if err != nil {
+		t.Fatalf("%s: ParseObfsKey: %v", label, err)
+	}
+	return key
+}
+
+func TestGenerateAndParseObfsKey(t *testing.T) {
+	encoded, err := GenerateObfsKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	k2, err := DeriveWrapKey("alpha-secret")
+	decoded, err := ParseObfsKey(encoded)
+	if err != nil || len(decoded) != WrapKeyLen {
+		t.Fatalf("ParseObfsKey failed: len=%d err=%v", len(decoded), err)
+	}
+	encoded2, err := GenerateObfsKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	k3, err := DeriveWrapKey("beta-secret")
-	if err != nil {
-		t.Fatal(err)
+	if encoded == encoded2 {
+		t.Fatal("distinct GenerateObfsKey calls returned identical keys")
 	}
-	if len(k1) != WrapKeyLen || !bytes.Equal(k1, k2) {
-		t.Fatalf("DeriveWrapKey not deterministic: len=%d", len(k1))
+
+	for _, candidate := range []string{
+		hex.EncodeToString(decoded),
+		base64.StdEncoding.EncodeToString(decoded),
+		base64.RawStdEncoding.EncodeToString(decoded),
+		base64.URLEncoding.EncodeToString(decoded),
+	} {
+		got, err := ParseObfsKey(candidate)
+		if err != nil || !bytes.Equal(got, decoded) {
+			t.Fatalf("ParseObfsKey(%q) failed: err=%v", candidate, err)
+		}
 	}
-	if bytes.Equal(k1, k3) {
-		t.Fatal("distinct passwords produced identical keys")
-	}
-	if _, err := DeriveWrapKey(""); err == nil {
-		t.Fatal("empty password must fail")
+
+	for _, invalid := range []string{"", "short", "%%%%", hex.EncodeToString(decoded[:16])} {
+		if _, err := ParseObfsKey(invalid); err == nil {
+			t.Fatalf("ParseObfsKey(%q) succeeded", invalid)
+		}
 	}
 }
 
 func TestControlSealOpenRoundTripAndTamperRejection(t *testing.T) {
-	key, err := DeriveWrapKey("control-test-password")
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := testObfsKey(t, "control")
 	cfg := NewObfsConfig()
 	state := NewObfsState()
-	payload := []byte("GETCONF:9000|dev1|control-test-password")
+	payload := []byte("H1:abcdef0123456789:W1:1:1")
 
 	wire, err := SealControl(nil, key, payload, cfg, state)
 	if err != nil {
@@ -60,7 +84,7 @@ func TestControlSealOpenRoundTripAndTamperRejection(t *testing.T) {
 	}
 
 	// Wrong key must fail authentication.
-	wrongKey, _ := DeriveWrapKey("wrong-password")
+	wrongKey := testObfsKey(t, "wrong")
 	if _, err := OpenControl(wrongKey, wire, out); err == nil {
 		t.Fatal("OpenControl accepted wrong key")
 	}
@@ -80,10 +104,7 @@ func TestControlSealOpenRoundTripAndTamperRejection(t *testing.T) {
 }
 
 func TestMaskUnmaskDataRoundTripAndZeroAEADOverhead(t *testing.T) {
-	key, err := DeriveWrapKey("data-test-password")
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := testObfsKey(t, "data")
 	cfg := &ObfsConfig{SSRC: 0x11223344, PayloadType: RTPPayloadType, PaddingMax: 0}
 	state := NewObfsState()
 
@@ -131,7 +152,7 @@ func TestMaskUnmaskDataRoundTripAndZeroAEADOverhead(t *testing.T) {
 }
 
 func TestMaskDataAppliesSmallPacketPaddingAndRejectsInvalidPadding(t *testing.T) {
-	key, _ := DeriveWrapKey("pad-test-password")
+	key := testObfsKey(t, "pad")
 	cfg := NewObfsConfig()
 	state := NewObfsState()
 	smallWG := make([]byte, 92) // WireGuard handshake response

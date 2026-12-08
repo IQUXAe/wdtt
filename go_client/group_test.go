@@ -145,15 +145,6 @@ func TestTerminalGroupCredentialErrors(t *testing.T) {
 	}
 }
 
-func TestWorkerPolicyRetryDelayIsBounded(t *testing.T) {
-	if got := workerPolicyRetryDelay(1); got != 5*time.Second {
-		t.Fatalf("first policy retry delay = %v", got)
-	}
-	if got := workerPolicyRetryDelay(100); got != 15*time.Second {
-		t.Fatalf("maximum policy retry delay = %v", got)
-	}
-}
-
 func TestGroupCredentialsStateRejectsStaleReplacement(t *testing.T) {
 	state := newGroupCredentialsState(Credentials{
 		User:     "first-user",
@@ -305,7 +296,7 @@ func TestWrapHandshakeRetryUsesShortDedicatedWindow(t *testing.T) {
 }
 
 func TestTurnCandidateRotationIsLimitedToPostAllocateHandshakeFailures(t *testing.T) {
-	if !shouldRotateTurnCandidateAfterSessionError(errors.New("WRAP_AUTH_TIMEOUT: сервер не ответил на GETCONF")) {
+	if !shouldRotateTurnCandidateAfterSessionError(errors.New("WRAP_AUTH_TIMEOUT: сервер не ответил на приветствие")) {
 		t.Fatal("expected TURN candidate rotation for WRAP_AUTH_TIMEOUT")
 	}
 
@@ -343,7 +334,7 @@ func TestConfigFirstStartGateBlocksEveryWorkerExceptTheConfigWorker(t *testing.T
 	}
 	select {
 	case err := <-waitDone:
-		t.Fatalf("another worker passed before GETCONF: %v", err)
+		t.Fatalf("another worker passed before primary ready: %v", err)
 	case <-time.After(20 * time.Millisecond):
 	}
 
@@ -352,10 +343,10 @@ func TestConfigFirstStartGateBlocksEveryWorkerExceptTheConfigWorker(t *testing.T
 		select {
 		case err := <-waitDone:
 			if err != nil {
-				t.Fatalf("worker failed after GETCONF: %v", err)
+				t.Fatalf("worker failed after primary ready: %v", err)
 			}
 		case <-time.After(time.Second):
-			t.Fatal("worker did not start after GETCONF")
+			t.Fatal("worker did not start after primary ready")
 		}
 	}
 }

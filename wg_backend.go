@@ -80,7 +80,7 @@ func wireGuardHexToBase64(value string) (string, error) {
 	return base64.StdEncoding.EncodeToString(raw), nil
 }
 
-func startKernelWG(keys *wgKeys, wgPort int, configDir string) (wgDevice, error) {
+func startKernelWG(serverPrivateKey string, wgPort int, configDir string) (wgDevice, error) {
 	if !commandExists("wg") || !commandExists("ip") {
 		return nil, errors.New("commands ip/wg are not installed")
 	}
@@ -117,7 +117,7 @@ func startKernelWG(keys *wgKeys, wgPort int, configDir string) (wgDevice, error)
 		keyFile.Close()
 		return nil, err
 	}
-	if _, err := keyFile.WriteString(keys.serverPrivate + "\n"); err != nil {
+	if _, err := keyFile.WriteString(serverPrivateKey + "\n"); err != nil {
 		keyFile.Close()
 		return nil, err
 	}
@@ -142,27 +142,27 @@ func startKernelWG(keys *wgKeys, wgPort int, configDir string) (wgDevice, error)
 	return dev, nil
 }
 
-func startWGBackend(mode string, keys *wgKeys, wgPort int, configDir string) (wgDevice, error) {
+func startWGBackend(mode, serverPrivateKey string, wgPort int, configDir string) (wgDevice, error) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	if mode == "" {
 		mode = "auto"
 	}
 	switch mode {
 	case "kernel":
-		return startKernelWG(keys, wgPort, configDir)
+		return startKernelWG(serverPrivateKey, wgPort, configDir)
 	case "userspace":
-		dev, err := startUserspaceWG(keys, wgPort)
+		dev, err := startUserspaceWG(serverPrivateKey, wgPort)
 		if err == nil {
 			logWGBackend("userspace")
 		}
 		return dev, err
 	case "auto":
-		if dev, err := startKernelWG(keys, wgPort, configDir); err == nil {
+		if dev, err := startKernelWG(serverPrivateKey, wgPort, configDir); err == nil {
 			return dev, nil
 		} else {
 			fmt.Printf("[WG] Kernel backend недоступен, использую userspace: %v\n", err)
 		}
-		dev, err := startUserspaceWG(keys, wgPort)
+		dev, err := startUserspaceWG(serverPrivateKey, wgPort)
 		if err == nil {
 			logWGBackend("userspace")
 		}

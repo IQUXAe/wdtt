@@ -676,14 +676,16 @@ func TestOpportunisticUDPListenerKeepsAcceptedConnectionAfterClose(t *testing.T)
 }
 
 func TestOpportunisticUDPListenerSupportsObfsControlAndDataRoundTrip(t *testing.T) {
-	keys := newWrapKeyStore()
-	const password = "wrapped-obfs-test-password"
-	if err := keys.SetPasswords(password, nil); err != nil {
-		t.Fatalf("SetPasswords: %v", err)
+	encodedKey, err := proto.GenerateObfsKey()
+	if err != nil {
+		t.Fatalf("GenerateObfsKey: %v", err)
+	}
+	key, err := proto.ParseObfsKey(encodedKey)
+	if err != nil {
+		t.Fatalf("ParseObfsKey: %v", err)
 	}
 	listener, err := listenWrapped(
 		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)},
-		keys,
 	)
 	if err != nil {
 		t.Fatalf("listenWrapped: %v", err)
@@ -712,7 +714,7 @@ func TestOpportunisticUDPListenerSupportsObfsControlAndDataRoundTrip(t *testing.
 			serverDone <- readErr
 			return
 		}
-		selectedKey, _, m, openErr := keys.OpenControl(buf[:n], plain)
+		m, openErr := proto.OpenControl(key, buf[:n], plain)
 		if openErr != nil {
 			serverDone <- openErr
 			return
@@ -721,7 +723,7 @@ func TestOpportunisticUDPListenerSupportsObfsControlAndDataRoundTrip(t *testing.
 			serverDone <- errors.New("unexpected control request")
 			return
 		}
-		replyCtrl, _ := proto.SealControl(nil, selectedKey, []byte("wrapped-ctrl-pong"), cfg, state)
+		replyCtrl, _ := proto.SealControl(nil, key, []byte("wrapped-ctrl-pong"), cfg, state)
 		if _, writeErr := conn.WriteTo(replyCtrl, addr); writeErr != nil {
 			serverDone <- writeErr
 			return
@@ -732,12 +734,12 @@ func TestOpportunisticUDPListenerSupportsObfsControlAndDataRoundTrip(t *testing.
 			serverDone <- readErr
 			return
 		}
-		m, openErr = proto.UnmaskData(selectedKey, buf[:n], plain)
+		m, openErr = proto.UnmaskData(key, buf[:n], plain)
 		if openErr != nil {
 			serverDone <- openErr
 			return
 		}
-		maskedPong, _ := proto.MaskData(nil, selectedKey, append([]byte("pong:"), plain[:m]...), cfg, state)
+		maskedPong, _ := proto.MaskData(nil, key, append([]byte("pong:"), plain[:m]...), cfg, state)
 		if _, writeErr := conn.WriteTo(maskedPong, addr); writeErr != nil {
 			serverDone <- writeErr
 			return
@@ -751,10 +753,6 @@ func TestOpportunisticUDPListenerSupportsObfsControlAndDataRoundTrip(t *testing.
 	}
 	defer clientUDP.Close()
 	_ = clientUDP.SetDeadline(time.Now().Add(3 * time.Second))
-	key, err := proto.DeriveWrapKey(password)
-	if err != nil {
-		t.Fatalf("DeriveWrapKey: %v", err)
-	}
 	cfg := proto.NewObfsConfig()
 	state := proto.NewObfsState()
 

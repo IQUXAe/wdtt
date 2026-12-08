@@ -10,46 +10,22 @@ import (
 	"wdtt.local/proto"
 )
 
-func TestParseConfigResponseWorkerPolicyLimit(t *testing.T) {
-	config, err := parseConfigResponse("POLICY:max_workers=12")
-	if config != "" {
-		t.Fatalf("expected no config, got %q", config)
-	}
-	maxWorkers, limited := workerPolicyLimit(err)
-	if !limited || maxWorkers != 12 {
-		t.Fatalf("expected worker policy limit 12, got limit=%d error=%v", maxWorkers, err)
-	}
-}
-
-func TestParseConfigResponseRejectsMalformedWorkerPolicy(t *testing.T) {
-	_, err := parseConfigResponse("POLICY:max_workers=none")
-	if err == nil || !strings.Contains(err.Error(), "некорректная политика") {
-		t.Fatalf("expected malformed policy error, got %v", err)
-	}
-}
-
-func TestParseConfigResponseKeepsRegularConfig(t *testing.T) {
-	const config = "[Interface]\nAddress=10.0.0.2/32"
-	parsed, err := parseConfigResponse(config)
-	if err != nil || parsed != config {
-		t.Fatalf("regular config changed: parsed=%q error=%v", parsed, err)
-	}
-}
-
-func TestWorkerPolicyRetriesOnlyWhenTheRequestedProfileFits(t *testing.T) {
-	if !shouldRetryWorkerPolicy(12, 9) {
-		t.Fatal("a nine-worker profile must recover after transient old sessions release")
-	}
-	if shouldRetryWorkerPolicy(12, 18) {
-		t.Fatal("a profile above the server policy must not retry rejected workers forever")
-	}
-}
-
-func TestRequestConfigIncludesTransportSessionCompatibly(t *testing.T) {
-	key, err := proto.DeriveWrapKey("secret")
+func testClientObfsKey(t *testing.T) []byte {
+	t.Helper()
+	encoded, err := proto.GenerateObfsKey()
 	if err != nil {
 		t.Fatal(err)
 	}
+	key, err := proto.ParseObfsKey(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func TestSendHelloSuccessAndRetryOnDroppedPacket(t *testing.T) {
+	key := testClientObfsKey(t)
+	wrongKey := testClientObfsKey(t)
 	serverConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -61,51 +37,53 @@ func TestRequestConfigIncludesTransportSessionCompatibly(t *testing.T) {
 	}
 	defer clientConn.Close()
 
-	payload := make(chan string, 1)
+	helloReceived := make(chan string, 2)
 	go func() {
-		buf := make([]byte, 4096)
-		plain := make([]byte, 4096)
-		n, remote, err := serverConn.ReadFrom(buf)
-		if err != nil {
-			payload <- "read-error"
-			return
+		buf := make([]byte, 2048)
+		plain := make([]byte, 2048)
+		for i := 0; i < 2; i++ {
+			n, remote, err := serverConn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			m, openErr := proto.OpenControl(key, buf[:n], plain)
+			if openErr != nil {
+				continue
+			}
+			helloReceived <- string(plain[:m])
+			if i == 0 {
+				// First hello dropped; also inject garbage and wrong-key packet that client must ignore.
+				_, _ = serverConn.WriteTo([]byte("garbage"), remote)
+				bad, _ := proto.SealControl(nil, wrongKey, proto.HelloReplyOK, proto.NewObfsConfig(), proto.NewObfsState())
+				_, _ = serverConn.WriteTo(bad, remote)
+				continue
+			}
+			okReply, _ := proto.SealControl(nil, key, proto.HelloReplyOK, proto.NewObfsConfig(), proto.NewObfsState())
+			_, _ = serverConn.WriteTo(okReply, remote)
 		}
-		m, openErr := proto.OpenControl(key, buf[:n], plain)
-		if openErr != nil {
-			payload <- "open-error"
-			return
-		}
-		payload <- string(plain[:m])
-		reply, _ := proto.SealControl(nil, key, []byte("NOCONF"), proto.NewObfsConfig(), proto.NewObfsState())
-		_, _ = serverConn.WriteTo(reply, remote)
 	}()
 
-	config, err := RequestConfig(
+	err = SendHello(
 		context.Background(),
 		clientConn,
 		serverConn.LocalAddr(),
 		key,
 		proto.NewObfsConfig(),
 		proto.NewObfsState(),
-		"9000",
-		"android-device",
-		"secret",
-		`{"name":"Phone"}`,
 		"transport-session-0001",
+		proto.Worker{Slot: 3, Attempt: 5},
 	)
-	if err != nil || config != "" {
-		t.Fatalf("request failed: config=%q error=%v", config, err)
+	if err != nil {
+		t.Fatalf("SendHello: %v", err)
 	}
-	if got := <-payload; got != `GETCONF:9000|android-device|secret|{"name":"Phone"}|transport-session-0001` {
-		t.Fatalf("unexpected request payload: %q", got)
+	got := <-helloReceived
+	if got != "H1:transport-session-0001:W1:3:5" {
+		t.Fatalf("hello payload = %q", got)
 	}
 }
 
-func TestRequestConfigStopsWaitingWhenTransportIsCancelled(t *testing.T) {
-	key, err := proto.DeriveWrapKey("secret")
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestSendHelloStopsWaitingWhenTransportIsCancelled(t *testing.T) {
+	key := testClientObfsKey(t)
 	serverConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -119,45 +97,49 @@ func TestRequestConfigStopsWaitingWhenTransportIsCancelled(t *testing.T) {
 
 	received := make(chan struct{}, 1)
 	go func() {
-		buf := make([]byte, 4096)
+		buf := make([]byte, 2048)
 		if _, _, err := serverConn.ReadFrom(buf); err == nil {
 			close(received)
 		}
 	}()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	requestDone := make(chan error, 1)
+	done := make(chan error, 1)
 	go func() {
-		_, err := RequestConfig(
+		done <- SendHello(
 			ctx,
 			clientConn,
 			serverConn.LocalAddr(),
 			key,
 			proto.NewObfsConfig(),
 			proto.NewObfsState(),
-			"9000",
-			"android-device",
-			"secret",
-			"",
 			"transport-session-0001",
+			proto.Worker{Slot: 1, Attempt: 1},
 		)
-		requestDone <- err
 	}()
 
 	select {
 	case <-received:
 	case <-time.After(time.Second):
-		t.Fatal("server did not receive GETCONF")
+		t.Fatal("server did not receive hello")
 	}
 	cancel()
 
 	select {
-	case err := <-requestDone:
+	case err := <-done:
 		if err == nil {
-			t.Fatal("cancelled GETCONF unexpectedly succeeded")
+			t.Fatal("cancelled SendHello unexpectedly succeeded")
 		}
 	case <-time.After(time.Second):
-		t.Fatal("cancelled GETCONF kept waiting")
+		t.Fatal("cancelled SendHello kept waiting")
+	}
+}
+
+func TestSendHelloRejectsInvalidSessionOrWorker(t *testing.T) {
+	key := testClientObfsKey(t)
+	err := SendHello(context.Background(), nil, nil, key, proto.NewObfsConfig(), proto.NewObfsState(), "short", proto.Worker{Slot: 1, Attempt: 1})
+	if err == nil || !strings.Contains(err.Error(), "FATAL_TRANSPORT") {
+		t.Fatalf("expected FATAL_TRANSPORT for invalid hello args, got %v", err)
 	}
 }
 

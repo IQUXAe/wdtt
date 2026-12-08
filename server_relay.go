@@ -2,10 +2,8 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"errors"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,17 +12,19 @@ import (
 )
 
 // A WireGuard peer has one roaming UDP endpoint. A deviceWGRelay gives all
-// workers of one device a single stable source socket and multiplexes the
-// already-encrypted WireGuard datagrams around it.
+// workers of one transport session a single stable source socket and multiplexes
+// the already-encrypted WireGuard datagrams around it.
 type deviceWGAttachment struct {
-	lease      atomic.Pointer[accessWorkerLease]
+	slot       uint32
+	attempt    uint64
+	retired    atomic.Bool
+	conn       net.PacketConn
 	queue      *proto.TransportQueue
 	downstream chan []byte
 }
 
 func (a *deviceWGAttachment) isRetired() bool {
-	lease := a.lease.Load()
-	return lease != nil && lease.retired.Load()
+	return a.retired.Load()
 }
 
 func (a *deviceWGAttachment) offerData(p []byte) bool {
@@ -59,7 +59,9 @@ func (a *deviceWGAttachment) takeData(ctx context.Context) ([]byte, bool) {
 }
 
 func (a *deviceWGAttachment) drainMeasured() {
-	a.queue.Drain()
+	if a.queue != nil {
+		a.queue.Drain()
+	}
 }
 
 type deviceWGRelay struct {
@@ -69,6 +71,8 @@ type deviceWGRelay struct {
 	conn            *net.UDPConn
 	mu              sync.Mutex
 	attachments     map[*deviceWGAttachment]struct{}
+	bySlot          map[uint32]*deviceWGAttachment
+	maxAttempt      map[uint32]uint64
 	order           []*deviceWGAttachment
 	rrIndex         int
 	rrCount         int
@@ -80,12 +84,17 @@ var deviceWGRelays = struct {
 	byKey map[string]*deviceWGRelay
 }{byKey: make(map[string]*deviceWGRelay)}
 
-func acquireDeviceWGRelay(deviceID, wgEndpoint string) (*deviceWGRelay, *deviceWGAttachment, error) {
-	key := deviceID + "\x00" + wgEndpoint
+func acquireDeviceWGRelay(
+	sessionID, wgEndpoint string,
+	worker proto.Worker,
+	clientConn net.PacketConn,
+) (*deviceWGRelay, *deviceWGAttachment, error) {
+	key := sessionID + "\x00" + wgEndpoint
 	deviceWGRelays.Lock()
 	defer deviceWGRelays.Unlock()
 
 	relay := deviceWGRelays.byKey[key]
+	created := false
 	if relay == nil {
 		remote, err := net.ResolveUDPAddr("udp", wgEndpoint)
 		if err != nil {
@@ -101,30 +110,67 @@ func acquireDeviceWGRelay(deviceID, wgEndpoint string) (*deviceWGRelay, *deviceW
 			key:         key,
 			conn:        conn,
 			attachments: make(map[*deviceWGAttachment]struct{}),
+			bySlot:      make(map[uint32]*deviceWGAttachment),
+			maxAttempt:  make(map[uint32]uint64),
 		}
 		deviceWGRelays.byKey[key] = relay
+		created = true
 		go relay.readLoop()
 	}
-	attachment := &deviceWGAttachment{downstream: make(chan []byte, 384)}
+
+	attachment := &deviceWGAttachment{
+		slot:       worker.Slot,
+		attempt:    worker.Attempt,
+		conn:       clientConn,
+		downstream: make(chan []byte, 384),
+	}
 	if proto.MetricsEnabled.Load() {
 		attachment.queue = proto.NewTransportQueue(384)
 	}
-	// The registry lock protects lookup/lifetime, not the readers of this
-	// relay. Publication must use the same lock as dispatch and release.
+
+	var retiredConn net.PacketConn
 	relay.mu.Lock()
+	if worker.Valid() {
+		prevAttempt := relay.maxAttempt[worker.Slot]
+		if worker.Attempt < prevAttempt || (worker.Attempt == prevAttempt && relay.bySlot[worker.Slot] != nil) {
+			relay.mu.Unlock()
+			if created {
+				relay.closeIfUnusedLocked(deviceWGRelays.byKey)
+			}
+			return nil, nil, errors.New("stale worker attempt")
+		}
+		if old := relay.bySlot[worker.Slot]; old != nil {
+			old.retired.Store(true)
+			retiredConn = old.conn
+			relay.removeAttachmentLocked(old)
+		}
+		relay.maxAttempt[worker.Slot] = worker.Attempt
+		relay.bySlot[worker.Slot] = attachment
+	}
 	relay.attachments[attachment] = struct{}{}
 	relay.order = append(relay.order, attachment)
 	relay.mu.Unlock()
+
+	if retiredConn != nil {
+		_ = retiredConn.SetDeadline(time.Now())
+	}
 	return relay, attachment, nil
 }
 
-func (relay *deviceWGRelay) release(attachment *deviceWGAttachment) {
-	if relay == nil || attachment == nil {
-		return
-	}
-	deviceWGRelays.Lock()
-	defer deviceWGRelays.Unlock()
+func (relay *deviceWGRelay) closeIfUnusedLocked(registry map[string]*deviceWGRelay) {
 	relay.mu.Lock()
+	empty := len(relay.attachments) == 0
+	if empty && !relay.closed {
+		relay.closed = true
+		_ = relay.conn.Close()
+	}
+	relay.mu.Unlock()
+	if empty && registry[relay.key] == relay {
+		delete(registry, relay.key)
+	}
+}
+
+func (relay *deviceWGRelay) removeAttachmentLocked(attachment *deviceWGAttachment) {
 	delete(relay.attachments, attachment)
 	attachment.drainMeasured()
 	for i, candidate := range relay.order {
@@ -139,6 +185,20 @@ func (relay *deviceWGRelay) release(attachment *deviceWGAttachment) {
 	} else {
 		relay.rrIndex %= len(relay.order)
 	}
+}
+
+func (relay *deviceWGRelay) release(attachment *deviceWGAttachment) {
+	if relay == nil || attachment == nil {
+		return
+	}
+	deviceWGRelays.Lock()
+	defer deviceWGRelays.Unlock()
+	relay.mu.Lock()
+	attachment.retired.Store(true)
+	if attachment.slot != 0 && relay.bySlot[attachment.slot] == attachment {
+		delete(relay.bySlot, attachment.slot)
+	}
+	relay.removeAttachmentLocked(attachment)
 	empty := len(relay.attachments) == 0
 	if empty && !relay.closed {
 		relay.uplinkOrder.Report("server_uplink")
@@ -207,15 +267,6 @@ func (relay *deviceWGRelay) readLoop() {
 		}
 		relay.dispatchPacket(buf[:n])
 	}
-}
-
-func deviceLogRef(deviceID string) string {
-	clean := strings.TrimSpace(deviceID)
-	if clean == "" {
-		return "unknown"
-	}
-	sum := sha256.Sum256([]byte(clean))
-	return hex.EncodeToString(sum[:6])
 }
 
 var bufPool = sync.Pool{

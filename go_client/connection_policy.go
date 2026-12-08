@@ -10,7 +10,7 @@ import (
 )
 
 // Connection selection is independent of the server's packet framing. A
-// candidate is accepted only after authenticated GETCONF and transport negotiation.
+// candidate is accepted only after authenticated hello and transport negotiation.
 // There is one discovery attempt for the entire client, not one per worker.
 const (
 	connectionAttemptBudget        = 12
