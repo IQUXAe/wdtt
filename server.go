@@ -23,7 +23,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -253,7 +252,6 @@ type ClientDevice struct {
 }
 
 type PasswordEntry struct {
-	Limits         ClientLimits               `json:"limits"`
 	ExtraFields    map[string]json.RawMessage `json:"-"`                     // Preserve compatible fields written by another server/client version.
 	DeviceID       string                     `json:"device_id"`             // пусто = ещё не привязан
 	ExpiresAt      int64                      `json:"expires_at"`            // unix timestamp
@@ -320,8 +318,6 @@ type BindHistoryEntry struct {
 type Database struct {
 	ExtraFields    map[string]json.RawMessage `json:"-"` // Preserve compatible fields written by another server/client version.
 	MainPassword   string                     `json:"main_password"`
-	AdminID        string                     `json:"admin_id"`
-	BotToken       string                     `json:"bot_token"`
 	DNS            string                     `json:"dns,omitempty"`
 	MaxPasswords   int                        `json:"max_passwords,omitempty"`
 	DefaultPorts   string                     `json:"default_ports,omitempty"`
@@ -664,7 +660,41 @@ func adminDeviceIDSet(loaded *Database) map[string]struct{} {
 	return result
 }
 
-func initDB(dir, mainPass, adminID, botToken, dnsValue string) error {
+func normalizeDNSInput(input string) (string, error) {
+	parts := strings.Split(input, ",")
+	cleaned := make([]string, 0, len(parts))
+	for _, part := range parts {
+		value := strings.TrimSpace(part)
+		if value == "" {
+			continue
+		}
+		if len(value) > 64 {
+			return "", fmt.Errorf("DNS %q слишком длинный", value)
+		}
+		for _, r := range value {
+			if !(r == '.' || r == ':' || r == '-' || r == '_' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+				return "", fmt.Errorf("DNS %q содержит недопустимые символы", value)
+			}
+		}
+		cleaned = append(cleaned, value)
+	}
+	if len(cleaned) == 0 {
+		return "", errors.New("DNS не должен быть пустым")
+	}
+	if len(cleaned) > 4 {
+		return "", errors.New("укажите не больше 4 DNS через запятую")
+	}
+	return strings.Join(cleaned, ","), nil
+}
+
+func maskPassword(pass string) string {
+	if len(pass) <= 3 {
+		return pass
+	}
+	return pass[:3] + "****"
+}
+
+func initDB(dir, mainPass, dnsValue string) error {
 	dbFile = filepath.Join(dir, "passwords.json")
 	loaded, err := loadDatabaseFile(dbFile)
 	firstInstall := os.IsNotExist(err)
@@ -685,14 +715,11 @@ func initDB(dir, mainPass, adminID, botToken, dnsValue string) error {
 			Devices:   make(map[string]*ClientDevice),
 		}
 	}
-	if err := recoverClientQuotas(loaded); err != nil {
-		return err
-	}
 	db = loaded
 	// Legacy units can still contain startup defaults or obsolete credentials.
 	// Once a database exists, management changes from any client take priority.
 	if firstInstall {
-		db.MainPassword, db.AdminID, db.BotToken = mainPass, adminID, botToken
+		db.MainPassword = mainPass
 	}
 	if db.DNS != "" {
 		dnsValue = db.DNS
@@ -720,7 +747,6 @@ func initDB(dir, mainPass, adminID, botToken, dnsValue string) error {
 	if strings.TrimSpace(db.MainPassword) == "" {
 		return errors.New("main_password в passwords.json пуст; запуск без явного восстановления запрещён")
 	}
-	db.AdminProfile = normalizeAdminProfileForStorage(db.AdminProfile, db.DefaultPorts)
 	setServerDefaultPorts(db.DefaultPorts)
 	setServerPublicIPOverride(db.PublicIP)
 	if err := saveDB(); err != nil {
@@ -730,19 +756,6 @@ func initDB(dir, mainPass, adminID, botToken, dnsValue string) error {
 		return fmt.Errorf("инициализация ключей обёртки: %w", err)
 	}
 	return nil
-}
-
-// botRuntimeCredentials returns the values persisted in the protected database.
-// Deploy updates intentionally do not put these values back into systemd or the
-// process command line, so every restart must use the database as the runtime
-// source of truth.
-func botRuntimeCredentials() (string, string) {
-	dbMutex.Lock()
-	defer dbMutex.Unlock()
-	if db == nil {
-		return "", ""
-	}
-	return strings.TrimSpace(db.BotToken), strings.TrimSpace(db.AdminID)
 }
 
 func saveDB() error {
@@ -1251,7 +1264,7 @@ func statsLoop(ctx context.Context, configDir string) {
 		flushAccessTraffic()
 		dbMutex.Lock()
 		if atomic.SwapInt32(&dbTrafficDirty, 0) == 1 {
-			if err := saveTrafficCheckpoint(); err != nil {
+			if err := saveDB(); err != nil {
 				atomic.StoreInt32(&dbTrafficDirty, 1)
 			}
 		}
@@ -1280,7 +1293,7 @@ func statsLoop(ctx context.Context, configDir string) {
 			numPasswords := len(db.Passwords)
 			numDevices := len(db.Devices)
 			if atomic.SwapInt32(&dbTrafficDirty, 0) == 1 {
-				if err := saveTrafficCheckpoint(); err != nil {
+				if err := saveDB(); err != nil {
 					atomic.StoreInt32(&dbTrafficDirty, 1)
 				}
 			}
@@ -1538,16 +1551,11 @@ func main() {
 		fmt.Println(wdttServerVersion)
 		return
 	}
-	if len(os.Args) > 1 && os.Args[1] == "admin" {
-		os.Exit(runAdminCLI(os.Args[2:]))
-	}
 
 	listen := flag.String("listen", "0.0.0.0:56000", "DTLS адрес")
 	wgPort := flag.Int("wg-port", defaultInternalWGPort, "WireGuard UDP порт")
 	configDir := flag.String("config-dir", "/etc/wdtt", "директория конфигурации")
 	mainPass := flag.String("password", "", "пароль владельца")
-	adminID := flag.String("admin", "", "Telegram Admin ID")
-	botToken := flag.String("bot-token", "", "Telegram Bot Token")
 	dnsValue := flag.String("dns", "", "начальный DNS для WireGuard-клиентов; существующая база имеет приоритет")
 	maxPasswordsFlag := flag.Int("max-passwords", defaultMaxGeneratedPasswords, "максимум активных сгенерированных паролей")
 	maxWorkersFlag := flag.Int("max-workers-per-access", defaultMaxWorkersPerAccess, "максимум одновременных DTLS-воркеров одного доступа; 0 отключает лимит")
@@ -1645,7 +1653,7 @@ func main() {
 	if err := cleanupServerNetwork(*configDir); err != nil {
 		log.Fatalf("[NAT] Прежняя сеть требует безопасного восстановления: %v", err)
 	}
-	if err := initDB(*configDir, *mainPass, *adminID, *botToken, *dnsValue); err != nil {
+	if err := initDB(*configDir, *mainPass, *dnsValue); err != nil {
 		log.Fatalf("[DB] Безопасный запуск остановлен: %v", err)
 	}
 
@@ -1665,10 +1673,6 @@ func main() {
 		log.Printf("[DB] Удалено истёкших паролей при старте: %d", removed)
 	}
 	syncPersistedPeersToWG(wgDev)
-	if err := startAdminSocket(ctx, *configDir, wgDev); err != nil {
-		log.Fatalf("[ADMIN] Локальное управление: %v", err)
-	}
-	startServerBackupScheduler(ctx, *configDir)
 	defer func() {
 		wgDev.Close()
 		if state, err := readServerNetworkLease(*configDir); err != nil {
@@ -1683,8 +1687,6 @@ func main() {
 	go statsLoop(ctx, *configDir)
 	go systemMetricsLoop(ctx)
 	go expiredPasswordJanitor(ctx, wgDev)
-	storedBotToken, storedAdminID := botRuntimeCredentials()
-	go botLoop(storedBotToken, storedAdminID, wgDev)
 
 	addr, _ := net.ResolveUDPAddr("udp", *listen)
 	cert, _ := selfsign.GenerateSelfSigned()
@@ -1997,7 +1999,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				authorized = true
 				snapshot := *dev
 				connDevice = &snapshot
-				configResponse = transportCapabilities() + trafficStatusCapability + buildClientConfig(keys.serverPublic, dev.PrivKey, dev.IP, clientPort)
+				configResponse = transportCapabilities() + buildClientConfig(keys.serverPublic, dev.PrivKey, dev.IP, clientPort)
 			} else {
 				configResponse = "NOCONF"
 			}
@@ -2085,8 +2087,6 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 		return
 	}
 
-	prepareAccessLimits(runtimeLease)
-
 	atomic.AddInt32(&activeConns, 1)
 	defer atomic.AddInt32(&activeConns, -1)
 
@@ -2148,9 +2148,6 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 		}
 	}
 	writeToWG := func(packet []byte) error {
-		if err := runtimeLease.consumeQuota(len(packet)); err != nil {
-			return err
-		}
 		if relay != nil {
 			return relay.writeFrom(relayAttachment, packet)
 		}
@@ -2162,13 +2159,10 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 			return
 		}
 		if err := writeToWG(firstPacket); err != nil {
-			if !errors.Is(err, errAccessUnavailable) {
-				return
-			}
-		} else {
-			atomic.AddInt64(&totalBytesFromClient, int64(len(firstPacket)))
-			recordAccessTraffic(runtimeLease, 0, int64(len(firstPacket)))
+			return
 		}
+		atomic.AddInt64(&totalBytesFromClient, int64(len(firstPacket)))
+		recordAccessTraffic(runtimeLease, 0, int64(len(firstPacket)))
 	}
 
 	pctx, pcancel := context.WithCancel(ctx)
@@ -2182,11 +2176,6 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 	}
 	var clientWriteMu sync.Mutex
 	writeClientPacket := func(packet []byte) error {
-		if isQuotaDataPacket(packet) {
-			if err := runtimeLease.consumeDirectionalQuota(len(packet), true); err != nil {
-				return err
-			}
-		}
 		clientWriteMu.Lock()
 		defer clientWriteMu.Unlock()
 		clientConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
@@ -2270,16 +2259,6 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				continue
 			}
 			framed := false
-			if strings.HasPrefix(string((*b)[:nn]), trafficStatusPrefix) {
-				response, valid := clientTrafficStatusResponse(runtimeLease, string((*b)[:nn]))
-				if connDevice == nil || !valid || !accessIdentityIsActive(identity) {
-					return
-				}
-				if err := writeClientPacket([]byte(response)); err != nil {
-					return
-				}
-				continue
-			}
 			if useUplink {
 				kind, seq, payload, ok := pathprobe.Parse((*b)[:nn])
 				if ok {
@@ -2402,82 +2381,6 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				}
 				continue
 			}
-			if request, ok := parseDeploySafeStartRequest((*b)[:nn]); ok {
-				if err := writeClientPacket([]byte(updateMetadataResponsePrefix + request.requestID + "|ACK|")); err != nil {
-					return
-				}
-				select {
-				case updateRelayGate <- struct{}{}:
-					go func() {
-						defer func() { <-updateRelayGate }()
-						payload, digest, relayErr := executeCachedDeploySafeRequest(
-							configDir,
-							wgDev,
-							identity,
-							request,
-						)
-						metadata := []byte(fmt.Sprintf("%d|%s", len(payload), digest))
-						for _, frame := range encodeUpdateMetadataResponse(request.requestID, metadata, relayErr) {
-							if err := runtimeLease.download.wait(pctx, len(frame)); err != nil {
-								return
-							}
-							if writeClientPacket(frame) != nil {
-								return
-							}
-							atomic.AddInt64(&totalBytesToClient, int64(len(frame)))
-						}
-					}()
-				default:
-					for _, frame := range encodeUpdateMetadataResponse(
-						request.requestID,
-						nil,
-						errors.New("канал безопасных операций занят"),
-					) {
-						if writeClientPacket(frame) != nil {
-							return
-						}
-					}
-				}
-				continue
-			}
-			if request, ok := parseDeploySafeChunkRequest((*b)[:nn]); ok {
-				if err := writeClientPacket([]byte(updateMetadataResponsePrefix + request.requestID + "|ACK|")); err != nil {
-					return
-				}
-				select {
-				case updateRelayGate <- struct{}{}:
-					go func() {
-						defer func() { <-updateRelayGate }()
-						payload, relayErr := readDeploySafeChunk(identity, request)
-						if relayErr == nil {
-							if writeClientPacket([]byte(updateAPKChunkResponsePrefix+request.requestID+"|READY|")) != nil {
-								return
-							}
-						}
-						for _, frame := range encodeUpdateAPKChunkResponse(request.requestID, payload, relayErr) {
-							if err := runtimeLease.download.wait(pctx, len(frame)); err != nil {
-								return
-							}
-							if writeClientPacket(frame) != nil {
-								return
-							}
-							atomic.AddInt64(&totalBytesToClient, int64(len(frame)))
-							time.Sleep(100 * time.Microsecond)
-						}
-					}()
-				default:
-					for _, frame := range encodeUpdateAPKChunkResponse(
-						request.requestID,
-						nil,
-						errors.New("канал безопасных операций занят"),
-					) {
-						if writeClientPacket(frame) != nil {
-							return
-						}
-					}
-				}
-				continue
-			}
 			if time.Since(lastAccessCheck) >= 5*time.Second {
 				if !accessIdentityIsActive(identity) {
 					return
@@ -2493,9 +2396,6 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				}
 			}
 			if err := writeToWG((*b)[:nn]); err != nil {
-				if errors.Is(err, errAccessUnavailable) {
-					continue
-				}
 				return
 			}
 			atomic.AddInt64(&totalBytesFromClient, int64(nn))
@@ -2550,9 +2450,6 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				}
 				writeStarted := time.Now()
 				err := writeClientPacket(packet)
-				if errors.Is(err, errAccessUnavailable) {
-					return true
-				}
 				if relayAttachment != nil && relayAttachment.queue != nil {
 					relayAttachment.queue.noteWrite(writeStarted, len(packet), err)
 				}
@@ -3621,885 +3518,4 @@ func normalizeUpdateVersionTag(value string) string {
 		return ""
 	}
 	return "v" + strconv.Itoa(version)
-}
-
-const (
-	deploySafeRequestPrefix      = "WDTT_DEPLOY1|"
-	deploySafeChunkRequestPrefix = "WDTT_DEPLOY_CHUNK1|"
-	deploySafeRequestMaxBytes    = 64 * 1024
-	deploySafeResponseMaxBytes   = 12 * 1024 * 1024
-	deploySafeChunkMaxBytes      = 32 * 1024
-	deploySafeCacheTTL           = 5 * time.Minute
-)
-
-type deploySafeStartRequest struct {
-	requestID string
-	digest    string
-	payload   []byte
-}
-
-type deploySafeChunkRequest struct {
-	requestID string
-	baseID    string
-	offset    int
-	length    int
-	digest    string
-}
-
-type deploySafeCacheEntry struct {
-	requestDigest string
-	createdAt     time.Time
-	ready         chan struct{}
-	payload       []byte
-	digest        string
-	err           error
-}
-
-var deploySafeRelayCache = struct {
-	sync.Mutex
-	entries map[string]*deploySafeCacheEntry
-}{entries: make(map[string]*deploySafeCacheEntry)}
-
-var deploySafeBackupIDPattern = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$`)
-
-func parseDeploySafeStartRequest(packet []byte) (deploySafeStartRequest, bool) {
-	value := string(packet)
-	if !strings.HasPrefix(value, deploySafeRequestPrefix) {
-		return deploySafeStartRequest{}, false
-	}
-	parts := strings.SplitN(value, "|", 4)
-	if len(parts) != 4 {
-		return deploySafeStartRequest{}, false
-	}
-	requestID := normalizeUpdateRelayRequestID(parts[1])
-	digest := strings.ToLower(parts[2])
-	payload, decodeErr := base64.RawURLEncoding.DecodeString(parts[3])
-	if requestID == "" || !validHexDigest(digest) || decodeErr != nil || len(payload) == 0 || len(payload) > deploySafeRequestMaxBytes {
-		return deploySafeStartRequest{}, false
-	}
-	actual := sha256.Sum256(payload)
-	if hex.EncodeToString(actual[:]) != digest {
-		return deploySafeStartRequest{}, false
-	}
-	return deploySafeStartRequest{requestID: requestID, digest: digest, payload: payload}, true
-}
-
-func parseDeploySafeChunkRequest(packet []byte) (deploySafeChunkRequest, bool) {
-	value := string(packet)
-	if !strings.HasPrefix(value, deploySafeChunkRequestPrefix) {
-		return deploySafeChunkRequest{}, false
-	}
-	parts := strings.SplitN(value, "|", 6)
-	if len(parts) != 6 {
-		return deploySafeChunkRequest{}, false
-	}
-	requestID := normalizeUpdateRelayRequestID(parts[1])
-	baseID := normalizeUpdateRelayRequestID(parts[2])
-	offset64, offsetErr := strconv.ParseInt(parts[3], 10, 32)
-	length64, lengthErr := strconv.ParseInt(parts[4], 10, 32)
-	digest := strings.ToLower(parts[5])
-	if requestID == "" || baseID == "" || offsetErr != nil || lengthErr != nil ||
-		offset64 < 0 || length64 < 1 || length64 > deploySafeChunkMaxBytes || !validHexDigest(digest) {
-		return deploySafeChunkRequest{}, false
-	}
-	return deploySafeChunkRequest{
-		requestID: requestID,
-		baseID:    baseID,
-		offset:    int(offset64),
-		length:    int(length64),
-		digest:    digest,
-	}, true
-}
-
-func validHexDigest(value string) bool {
-	if len(value) != 64 {
-		return false
-	}
-	_, err := hex.DecodeString(value)
-	return err == nil
-}
-
-func deploySafeCacheKey(identity accessIdentity, requestID string) string {
-	return identity.id + ":" + requestID
-}
-
-func executeCachedDeploySafeRequest(
-	configDir string,
-	wgDev wgDevice,
-	identity accessIdentity,
-	request deploySafeStartRequest,
-) ([]byte, string, error) {
-	key := deploySafeCacheKey(identity, request.requestID)
-	now := time.Now()
-	deploySafeRelayCache.Lock()
-	for cacheKey, entry := range deploySafeRelayCache.entries {
-		if now.Sub(entry.createdAt) > deploySafeCacheTTL {
-			delete(deploySafeRelayCache.entries, cacheKey)
-		}
-	}
-	entry := deploySafeRelayCache.entries[key]
-	if entry != nil {
-		if entry.requestDigest != request.digest {
-			deploySafeRelayCache.Unlock()
-			return nil, "", errors.New("идентификатор безопасного запроса уже использован")
-		}
-		ready := entry.ready
-		deploySafeRelayCache.Unlock()
-		select {
-		case <-ready:
-			return append([]byte(nil), entry.payload...), entry.digest, entry.err
-		case <-time.After(3 * time.Minute):
-			return nil, "", errors.New("безопасная операция на сервере не завершилась вовремя")
-		}
-	}
-	entry = &deploySafeCacheEntry{
-		requestDigest: request.digest,
-		createdAt:     now,
-		ready:         make(chan struct{}),
-	}
-	deploySafeRelayCache.entries[key] = entry
-	deploySafeRelayCache.Unlock()
-
-	payload, err := executeDeploySafeAdminRequest(configDir, wgDev, request.payload)
-	digest := ""
-	if err == nil {
-		if len(payload) == 0 || len(payload) > deploySafeResponseMaxBytes {
-			err = errors.New("ответ безопасной операции имеет недопустимый размер")
-		} else {
-			sum := sha256.Sum256(payload)
-			digest = hex.EncodeToString(sum[:])
-		}
-	}
-	deploySafeRelayCache.Lock()
-	entry.payload = append([]byte(nil), payload...)
-	entry.digest = digest
-	entry.err = err
-	close(entry.ready)
-	deploySafeRelayCache.Unlock()
-	return append([]byte(nil), payload...), digest, err
-}
-
-func executeDeploySafeAdminRequest(configDir string, wgDev wgDevice, payload []byte) ([]byte, error) {
-	var request adminRequest
-	decoder := json.NewDecoder(strings.NewReader(string(payload)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil {
-		return nil, errors.New("некорректный безопасный запрос управления")
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return nil, errors.New("некорректный безопасный запрос управления")
-	}
-	if !isRelayedDeployAdminCommandAllowed(request.Args) {
-		return nil, errors.New("операция недоступна через активный VPN")
-	}
-	response, err := executeLiveAdminRequest(configDir, request, wgDev)
-	if err != nil {
-		response = adminErrorResponse(err)
-	}
-	encoded, marshalErr := json.Marshal(response)
-	if marshalErr != nil {
-		return nil, fmt.Errorf("не удалось сформировать ответ управления: %w", marshalErr)
-	}
-	return encoded, nil
-}
-
-func isRelayedDeployAdminCommandAllowed(args []string) bool {
-	if len(args) == 0 {
-		return false
-	}
-	switch args[0] {
-	case "list":
-		return len(args) == 1
-	case "details":
-		return len(args) == 3 && args[1] == "--password" && strings.TrimSpace(args[2]) != ""
-	case "backup-status":
-		return len(args) == 1
-	case "backup-verify", "backup-export":
-		return len(args) == 3 && args[1] == "--id" && deploySafeBackupIDPattern.MatchString(args[2])
-	case "backup-create":
-		return len(args) == 3 && args[1] == "--reason" && args[2] == "manual"
-	case "safe-inspect":
-		return validateDeploySafeInspectArgs(args[1:]) == nil
-	default:
-		return false
-	}
-}
-
-func readDeploySafeChunk(identity accessIdentity, request deploySafeChunkRequest) ([]byte, error) {
-	key := deploySafeCacheKey(identity, request.baseID)
-	deploySafeRelayCache.Lock()
-	entry := deploySafeRelayCache.entries[key]
-	if entry == nil {
-		deploySafeRelayCache.Unlock()
-		return nil, errors.New("результат безопасной операции больше недоступен")
-	}
-	ready := entry.ready
-	deploySafeRelayCache.Unlock()
-	select {
-	case <-ready:
-	case <-time.After(3 * time.Minute):
-		return nil, errors.New("безопасная операция на сервере не завершилась вовремя")
-	}
-	deploySafeRelayCache.Lock()
-	defer deploySafeRelayCache.Unlock()
-	if entry.err != nil {
-		return nil, entry.err
-	}
-	if entry.digest != request.digest || request.offset > len(entry.payload) || request.length > len(entry.payload)-request.offset {
-		return nil, errors.New("запрошена недопустимая часть ответа")
-	}
-	return append([]byte(nil), entry.payload[request.offset:request.offset+request.length]...), nil
-}
-
-const deploySafeInspectOutputMaxBytes = 11 * 1024 * 1024
-
-var deploySafeInterfacePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$`)
-
-func validateDeploySafeInspectArgs(args []string) error {
-	if len(args) == 0 {
-		return errors.New("не указан вид безопасной проверки")
-	}
-	switch args[0] {
-	case "outbound-status", "outbound-diagnostics", "outbound-snapshot", "tun-candidates", "existing-install", "database-snapshot":
-		if len(args) != 1 {
-			return errors.New("у безопасной проверки есть лишние параметры")
-		}
-	case "server-diagnostics":
-		if len(args) != 4 {
-			return errors.New("не указаны ожидаемые порты диагностики")
-		}
-		for _, value := range args[1:] {
-			port, err := strconv.Atoi(value)
-			if err != nil || port < 1 || port > 65535 {
-				return errors.New("некорректный ожидаемый порт диагностики")
-			}
-		}
-	case "check-wireguard":
-		if len(args) != 2 || (args[1] != "wireguard_vps" && args[1] != "warp_free" && args[1] != "imported_wg") {
-			return errors.New("некорректный режим WireGuard-проверки")
-		}
-	case "check-tun":
-		if len(args) != 2 || !deploySafeInterfacePattern.MatchString(args[1]) {
-			return errors.New("некорректное имя TUN-интерфейса")
-		}
-	case "check-local-proxy":
-		if len(args) != 4 || !deploySafePort(args[1]) || !deploySafePlainValue(args[2], 128, false) || !deploySafePlainValue(args[3], 256, false) {
-			return errors.New("некорректные параметры локального прокси")
-		}
-	case "check-external-proxy":
-		if len(args) != 6 || (args[1] != "Socks5" && args[1] != "Http") ||
-			!deploySafeHost(args[2]) || !deploySafePort(args[3]) ||
-			!deploySafePlainValue(args[4], 128, true) || !deploySafePlainValue(args[5], 256, true) {
-			return errors.New("некорректные параметры внешнего прокси")
-		}
-	case "config-export":
-		if len(args) != 2 || (args[1] != "true" && args[1] != "false") {
-			return errors.New("некорректный режим экспорта настроек")
-		}
-	default:
-		return errors.New("неизвестная безопасная проверка")
-	}
-	return nil
-}
-
-func adminSafeInspect(configDir string, args []string) (adminResponse, error) {
-	if err := validateDeploySafeInspectArgs(args); err != nil {
-		return adminResponse{}, err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
-	defer cancel()
-	var output string
-	var err error
-	switch args[0] {
-	case "outbound-status":
-		output = deploySafeOutboundStatus(ctx, configDir)
-	case "outbound-diagnostics":
-		output = deploySafeOutboundDiagnostics(ctx, configDir)
-	case "outbound-snapshot":
-		output, err = deploySafeOutboundSnapshot(ctx, configDir)
-	case "tun-candidates":
-		output, err = deploySafeTunCandidates()
-	case "existing-install":
-		output = deploySafeExistingInstall(ctx, configDir)
-	case "database-snapshot":
-		output, err = deploySafeReadRegularFile(filepath.Join(configDir, "passwords.json"), 5_000_000, true)
-	case "server-diagnostics":
-		output = deploySafeServerDiagnostics(ctx, configDir, args[1], args[2], args[3])
-	case "check-wireguard":
-		output, err = deploySafeCheckWireGuard(ctx, configDir, args[1])
-	case "check-tun":
-		output, err = deploySafeCheckTun(ctx, args[1])
-	case "check-local-proxy":
-		output, err = deploySafeCheckLocalProxy(ctx, args[1], args[2], args[3])
-	case "check-external-proxy":
-		output, err = deploySafeCheckExternalProxy(ctx, args[1], args[2], args[3], args[4], args[5])
-	case "config-export":
-		output, err = deploySafeConfigExport(configDir, args[1] == "true")
-	}
-	if err != nil {
-		if strings.HasPrefix(err.Error(), "WDTT_ERROR=") {
-			return adminResponse{OK: true, SafeOutput: err.Error()}, nil
-		}
-		return adminResponse{}, err
-	}
-	if len(output) == 0 || len(output) > deploySafeInspectOutputMaxBytes {
-		return adminResponse{}, errors.New("ответ безопасной проверки имеет недопустимый размер")
-	}
-	return adminResponse{OK: true, SafeOutput: output}, nil
-}
-
-func deploySafeReadRegularFile(path string, limit int64, required bool) (string, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		if os.IsNotExist(err) && !required {
-			return "", nil
-		}
-		return "", err
-	}
-	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() < 1 || info.Size() > limit {
-		return "", fmt.Errorf("небезопасный или слишком большой файл настроек: %s", filepath.Base(path))
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
-}
-
-func deploySafeConfigExport(configDir string, includeWGKeys bool) (string, error) {
-	database, err := deploySafeReadRegularFile(filepath.Join(configDir, "passwords.json"), 5_000_000, true)
-	if err != nil {
-		return "", err
-	}
-	wgKeys := ""
-	if includeWGKeys {
-		wgKeys, err = deploySafeReadRegularFile(filepath.Join(configDir, "wg-keys.dat"), 4096, true)
-		if err != nil {
-			return "", err
-		}
-	}
-	outbound, err := deploySafeReadRegularFile(filepath.Join(configDir, "outbound-profile.env"), 2*1024*1024, false)
-	if err != nil {
-		return "", err
-	}
-	policy, err := deploySafeReadRegularFile(filepath.Join(configDir, "backup-policy.json"), 64*1024, false)
-	if err != nil {
-		return "", err
-	}
-	if policy == "" {
-		policy = `{"enabled":false,"interval_hours":24,"retention_count":14}`
-	}
-	document := map[string]string{
-		"passwords_b64":        deploySafeB64(database),
-		"wg_keys_b64":          deploySafeB64(wgKeys),
-		"outbound_profile_b64": deploySafeB64(outbound),
-		"backup_policy_b64":    deploySafeB64(policy),
-	}
-	encoded, err := json.Marshal(document)
-	if err != nil {
-		return "", err
-	}
-	return string(encoded), nil
-}
-
-func deploySafePort(value string) bool {
-	port, err := strconv.Atoi(value)
-	return err == nil && port >= 1 && port <= 65535
-}
-
-func deploySafePlainValue(value string, limit int, allowEmpty bool) bool {
-	if (!allowEmpty && value == "") || len(value) > limit || strings.ContainsAny(value, "\x00\r\n") {
-		return false
-	}
-	return true
-}
-
-func deploySafeHost(value string) bool {
-	if !deploySafePlainValue(value, 253, false) || strings.ContainsAny(value, "/:@[] ") {
-		return false
-	}
-	if net.ParseIP(value) != nil {
-		return true
-	}
-	if strings.HasPrefix(value, ".") || strings.HasSuffix(value, ".") {
-		return false
-	}
-	for _, label := range strings.Split(value, ".") {
-		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
-			return false
-		}
-		for _, char := range label {
-			if (char < 'a' || char > 'z') && (char < 'A' || char > 'Z') && (char < '0' || char > '9') && char != '-' {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func deploySafeCommand(ctx context.Context, name string, args ...string) string {
-	command := exec.CommandContext(ctx, name, args...)
-	output, err := command.CombinedOutput()
-	if err != nil && len(output) == 0 {
-		return ""
-	}
-	if len(output) > 128*1024 {
-		output = output[:128*1024]
-	}
-	return strings.TrimSpace(string(output))
-}
-
-func deploySafeCommandOK(ctx context.Context, name string, args ...string) (string, error) {
-	command := exec.CommandContext(ctx, name, args...)
-	output, err := command.Output()
-	if err != nil {
-		return "", err
-	}
-	if len(output) > 128*1024 {
-		return "", errors.New("ответ системной проверки слишком большой")
-	}
-	return strings.TrimSpace(string(output)), nil
-}
-
-func deploySafeServiceState(ctx context.Context, unit string, enabled bool) string {
-	verb := "is-active"
-	if enabled {
-		verb = "is-enabled"
-	}
-	state := strings.TrimSpace(deploySafeCommand(ctx, "systemctl", verb, unit))
-	if state == "" {
-		return "неизвестно"
-	}
-	return strings.Split(state, "\n")[0]
-}
-
-func deploySafeReadJSON(path string) map[string]any {
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) > 2*1024*1024 {
-		return nil
-	}
-	var value map[string]any
-	if json.Unmarshal(data, &value) != nil {
-		return nil
-	}
-	return value
-}
-
-func deploySafeJSONText(value map[string]any, key string) string {
-	if value == nil {
-		return ""
-	}
-	text, _ := value[key].(string)
-	return strings.TrimSpace(text)
-}
-
-func deploySafeOutboundMode(configDir string) (string, string, string) {
-	value := deploySafeReadJSON(filepath.Join(configDir, "outbound.json"))
-	mode := deploySafeJSONText(value, "outboundMode")
-	if mode == "" {
-		mode = "direct"
-	}
-	return mode, deploySafeJSONText(value, "detail"), deploySafeJSONText(value, "updatedAt")
-}
-
-func deploySafeModeLabel(mode string) string {
-	switch mode {
-	case "direct":
-		return "прямой выход"
-	case "external_proxy":
-		return "внешний TCP-прокси"
-	case "tun_interface":
-		return "существующий TUN-интерфейс"
-	case "warp_free":
-		return "бесплатный WARP"
-	case "imported_wg":
-		return "VPN/WireGuard-файл"
-	case "wireguard_vps":
-		return "выход через другой сервер"
-	default:
-		return mode
-	}
-}
-
-func deploySafeWDTTSource(ctx context.Context) string {
-	output := deploySafeCommand(ctx, "ip", "-4", "-o", "addr", "show", "dev", "wdtt0", "scope", "global")
-	for _, field := range strings.Fields(output) {
-		if ip, _, err := net.ParseCIDR(field); err == nil && ip.To4() != nil {
-			return ip.String()
-		}
-	}
-	return ""
-}
-
-// The route and HTTPS probe must use the same destination, without user curl configuration.
-func deploySafeRouteUsesInterface(route, expected string) bool {
-	fields := strings.Fields(route)
-	for i := 0; i+1 < len(fields); i++ {
-		if fields[i] == "dev" {
-			return fields[i+1] == expected && expected != ""
-		}
-	}
-	return false
-}
-
-func deploySafeRoutedPublicIP(ctx context.Context, source, iface string) string {
-	if net.ParseIP(source) == nil || iface == "" {
-		return ""
-	}
-	return deploySafeProbeIP(ctx, source, iface)
-}
-
-func deploySafePublicIP(ctx context.Context, source string) string {
-	// A source-bound call alone cannot establish that policy routing was applied.
-	if source != "" {
-		return ""
-	}
-	return deploySafeProbeIP(ctx, "", "")
-}
-
-func deploySafeProbeIP(ctx context.Context, source, iface string) string {
-	for _, host := range []string{"api.ipify.org", "checkip.amazonaws.com"} {
-		args := []string{"-q", "--proxy", "", "--noproxy", "*", "-4fsS", "--connect-timeout", "4", "--max-time", "10"}
-		if source != "" {
-			resolved, err := deploySafeCommandOK(ctx, "getent", "ahostsv4", host)
-			fields := strings.Fields(resolved)
-			if err != nil || len(fields) == 0 || net.ParseIP(fields[0]).To4() == nil {
-				continue
-			}
-			destination := fields[0]
-			route, err := deploySafeCommandOK(ctx, "ip", "-4", "route", "get", destination, "from", source)
-			if err != nil || !deploySafeRouteUsesInterface(route, iface) {
-				continue
-			}
-			args = append(args, "--interface", source, "--resolve", host+":443:"+destination)
-		}
-		args = append(args, "https://"+host)
-		output, err := deploySafeCommandOK(ctx, "curl", args...)
-		if err == nil && net.ParseIP(output).To4() != nil {
-			return output
-		}
-	}
-	return ""
-}
-
-func deploySafeOutboundStatus(ctx context.Context, configDir string) string {
-	mode, _, _ := deploySafeOutboundMode(configDir)
-	serverIP := deploySafePublicIP(ctx, "")
-	if serverIP == "" {
-		serverIP = "не удалось определить"
-	}
-	source := deploySafeWDTTSource(ctx)
-	exitIP := serverIP
-	if mode != "direct" && mode != "external_proxy" {
-		iface := "wg-wdtt-exit"
-		if mode == "tun_interface" {
-			iface = deploySafeFileFirstLine("/etc/wdtt-plus/tun-exit/interface")
-		}
-		exitIP = deploySafeRoutedPublicIP(ctx, source, iface)
-		if exitIP == "" {
-			exitIP = "не удалось проверить"
-		}
-	}
-	lines := []string{
-		"Текущий выход WDTT: " + deploySafeModeLabel(mode),
-		"Интерфейс клиентов: wdtt0",
-		"Внешний IP самого сервера: " + serverIP,
-		"Проверочный выход WDTT: " + exitIP,
-		"Прокси на этом VPS: " + deploySafeServiceState(ctx, "wdtt-3proxy.service", false),
-		"Автозапуск прокси на этом VPS: " + deploySafeServiceState(ctx, "wdtt-3proxy.service", true),
-		"Внешний TCP-прокси WDTT: " + deploySafeServiceState(ctx, "wdtt-redsocks.service", false),
-		"WireGuard-выход: " + deploySafeServiceState(ctx, "wdtt-wg-exit.service", false),
-		"TUN-выход: " + deploySafeServiceState(ctx, "wdtt-tun-exit.service", false),
-	}
-	if rules := deploySafeCommand(ctx, "ip", "rule", "show"); rules != "" {
-		if strings.Contains(rules, "lookup 100") || strings.Contains(rules, "lookup wdtt-exit") {
-			lines = append(lines, "Правило маршрутизации подсети WDTT: применено")
-		} else {
-			lines = append(lines, "Правило маршрутизации подсети WDTT: отсутствует")
-		}
-	}
-	return strings.Join(lines, "\n")
-}
-
-func deploySafeOutboundDiagnostics(ctx context.Context, configDir string) string {
-	sections := []string{deploySafeOutboundReportSummary(deploySafeOutboundStatus(ctx, configDir))}
-	for _, command := range [][]string{
-		{"ip", "rule", "show"},
-		{"ip", "route", "show", "table", "100"},
-		{"ip", "route", "show", "table", "110"},
-		{"iptables", "-t", "nat", "-S"},
-		{"iptables", "-S", "FORWARD"},
-	} {
-		output := deploySafeCommand(ctx, command[0], command[1:]...)
-		if output != "" {
-			sections = append(sections, strings.Join(command, " ")+":\n"+output)
-		}
-	}
-	return strings.Join(sections, "\n\n")
-}
-
-func deploySafeCheckWireGuard(ctx context.Context, configDir, expectedMode string) (string, error) {
-	mode, _, _ := deploySafeOutboundMode(configDir)
-	if _, err := deploySafeCommandOK(ctx, "wg", "show", "wg-wdtt-exit"); err != nil {
-		return "", errors.New("WDTT_ERROR=wireguard_not_active")
-	}
-	source := deploySafeWDTTSource(ctx)
-	if source == "" {
-		return "", errors.New("WDTT_ERROR=wdtt_test_source_missing")
-	}
-	ip := deploySafeRoutedPublicIP(ctx, source, "wg-wdtt-exit")
-	if ip == "" {
-		return "", errors.New("WDTT_ERROR=wireguard_exit_check_failed")
-	}
-	message := fmt.Sprintf("Проверка маршрута сервера через WireGuard успешна. Проверочный IP: %s", ip)
-	if mode != expectedMode {
-		message = fmt.Sprintf("Предупреждение: активен режим %s, ожидался %s.\n%s", deploySafeModeLabel(mode), deploySafeModeLabel(expectedMode), message)
-	}
-	return message, nil
-}
-
-func deploySafeCheckTun(ctx context.Context, interfaceName string) (string, error) {
-	if deploySafeFileFirstLine("/etc/wdtt-plus/tun-exit/owner") != "WDTT_TUN_EXIT_V1" ||
-		deploySafeFileFirstLine("/etc/wdtt-plus/tun-exit/interface") != interfaceName {
-		return "", errors.New("WDTT_ERROR=tun_exit_not_owned")
-	}
-	if !deploySafeActive(ctx, "wdtt-tun-exit.service") {
-		return "", errors.New("WDTT_ERROR=tun_exit_service_inactive")
-	}
-	source := deploySafeWDTTSource(ctx)
-	if source == "" {
-		return "", errors.New("WDTT_ERROR=wdtt_test_source_missing")
-	}
-	ip := deploySafeRoutedPublicIP(ctx, source, interfaceName)
-	if ip == "" {
-		return "", errors.New("WDTT_ERROR=tun_exit_check_failed")
-	}
-	return fmt.Sprintf("Проверка маршрута сервера через TUN-интерфейс %s успешна. Проверочный IP: %s", interfaceName, ip), nil
-}
-
-func deploySafeCheckLocalProxy(ctx context.Context, port, login, password string) (string, error) {
-	if state := deploySafeServiceState(ctx, "wdtt-3proxy.service", false); state != "active" && state != "неизвестно" {
-		return "", errors.New("WDTT_ERROR=local_proxy_service_inactive")
-	}
-	proxy := "127.0.0.1:" + port
-	ip, commandErr := deploySafeCommandOK(ctx, "curl", "-q", "--noproxy", "", "--proxy-user", login+":"+password, "--socks5-hostname", proxy, "-4fsS", "--connect-timeout", "4", "--max-time", "15", "https://api.ipify.org")
-	if commandErr != nil || net.ParseIP(ip).To4() == nil {
-		return "", errors.New("WDTT_ERROR=local_proxy_check_failed")
-	}
-	return fmt.Sprintf("Проверка успешна: SOCKS5 на %s отвечает с указанными логином и паролем. Выходной IP: %s", proxy, ip), nil
-}
-
-func deploySafeCheckExternalProxy(ctx context.Context, kind, host, port, login, password string) (string, error) {
-	scheme := "http"
-	if kind == "Socks5" {
-		scheme = "socks5h"
-	}
-	args := []string{"-q", "--noproxy", "", "--proxy", scheme + "://" + host + ":" + port}
-	if login != "" {
-		args = append(args, "--proxy-user", login+":"+password)
-	}
-	args = append(args, "-4fsS", "--connect-timeout", "5", "--max-time", "18", "https://api.ipify.org")
-	ip, commandErr := deploySafeCommandOK(ctx, "curl", args...)
-	if commandErr != nil || net.ParseIP(ip).To4() == nil {
-		return "", errors.New("WDTT_ERROR=external_proxy_check_failed")
-	}
-	return fmt.Sprintf("Проверка успешна: внешний TCP-прокси отвечает. IP через прокси: %s", ip), nil
-}
-
-func deploySafeReadEnv(path string) map[string]string {
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) > 2*1024*1024 {
-		return map[string]string{}
-	}
-	result := make(map[string]string)
-	for _, line := range strings.Split(string(data), "\n") {
-		name, value, ok := strings.Cut(line, "=")
-		if !ok || !regexp.MustCompile(`^[A-Z0-9_]+$`).MatchString(name) {
-			continue
-		}
-		result[name] = strings.TrimSpace(value)
-	}
-	return result
-}
-
-func deploySafeFlag(value bool) string {
-	if value {
-		return "1"
-	}
-	return "0"
-}
-
-func deploySafeActive(ctx context.Context, unit string) bool {
-	return deploySafeServiceState(ctx, unit, false) == "active"
-}
-
-func deploySafeEnabled(ctx context.Context, unit string) bool {
-	state := deploySafeServiceState(ctx, unit, true)
-	return state == "enabled" || state == "static"
-}
-
-func deploySafeFileFirstLine(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) > 64*1024 {
-		return ""
-	}
-	return strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
-}
-
-func deploySafeB64(value string) string {
-	return base64.StdEncoding.EncodeToString([]byte(value))
-}
-
-func deploySafeOutboundSnapshot(ctx context.Context, configDir string) (string, error) {
-	mode, detail, updatedAt := deploySafeOutboundMode(configDir)
-	profilePath := filepath.Join(configDir, "outbound-profile.env")
-	profile := deploySafeReadEnv(profilePath)
-	warpSelection := deploySafeReadEnv("/etc/wdtt-plus/warp/selected.env")
-	line := func(name, value string) string {
-		return name + "=" + strings.ReplaceAll(strings.ReplaceAll(value, "\n", ""), "\r", "")
-	}
-	localJSON := deploySafeReadJSON(filepath.Join(configDir, "local-proxy.json"))
-	localPort := profile["LOCAL_PROXY_PORT"]
-	if localPort == "" && localJSON != nil {
-		if number, ok := localJSON["socks5Port"].(float64); ok {
-			localPort = strconv.Itoa(int(number))
-		}
-	}
-	localLoginB64 := profile["LOCAL_PROXY_LOGIN_B64"]
-	localPasswordB64 := profile["LOCAL_PROXY_PASSWORD_B64"]
-	if localLoginB64 == "" {
-		localLoginB64 = deploySafeB64(deploySafeJSONText(localJSON, "login"))
-	}
-	if localPasswordB64 == "" {
-		localPasswordB64 = deploySafeB64(deploySafeJSONText(localJSON, "password"))
-	}
-	tunInterface := ""
-	if encoded := profile["TUN_INTERFACE_B64"]; encoded != "" {
-		if decoded, err := base64.StdEncoding.DecodeString(encoded); err == nil {
-			tunInterface = string(decoded)
-		}
-	}
-	if tunInterface == "" {
-		tunInterface = deploySafeFileFirstLine("/etc/wdtt-plus/tun-exit/interface")
-	}
-	ipRules := deploySafeCommand(ctx, "ip", "rule", "show")
-	route100 := deploySafeCommand(ctx, "ip", "route", "show", "table", "100")
-	route110 := deploySafeCommand(ctx, "ip", "route", "show", "table", "110")
-	iptablesNat := deploySafeCommand(ctx, "iptables", "-t", "nat", "-S")
-	iptablesForward := deploySafeCommand(ctx, "iptables", "-S", "FORWARD")
-	wgOwner := deploySafeFileFirstLine("/etc/wdtt-plus/wg-exit/owner")
-	wgConfigOwner := deploySafeFileFirstLine("/etc/wdtt-plus/wg-exit/config-owner")
-	localPresent := localJSON != nil
-	if _, err := os.Stat(filepath.Join(configDir, "3proxy.cfg")); err == nil {
-		localPresent = true
-	}
-	externalPresent := profile["EXTERNAL_PROXY_HOST_B64"] != "" || mode == "external_proxy"
-	wgPresent := profile["IMPORTED_WG_CONFIG_B64"] != "" || mode == "warp_free" || mode == "wireguard_vps" || mode == "imported_wg"
-	tunPresent := tunInterface != "" || mode == "tun_interface"
-	values := []string{
-		line("WDTT_OUTBOUND_MODE", mode), line("WDTT_OUTBOUND_DETAIL_B64", deploySafeB64(detail)), line("WDTT_OUTBOUND_UPDATED_AT", updatedAt),
-		line("WDTT_HAS_PROFILE", deploySafeFlag(len(profile) > 0)),
-		line("WDTT_LOCAL_PROXY_PRESENT", deploySafeFlag(localPresent)), line("WDTT_LOCAL_PROXY_ACTIVE", deploySafeFlag(deploySafeActive(ctx, "wdtt-3proxy.service"))),
-		line("WDTT_LOCAL_PROXY_PORT", localPort), line("WDTT_LOCAL_PROXY_LOGIN_B64", localLoginB64), line("WDTT_LOCAL_PROXY_PASSWORD_B64", localPasswordB64),
-		line("WDTT_LOCAL_PROXY_SERVICE_ENABLED", deploySafeFlag(deploySafeEnabled(ctx, "wdtt-3proxy.service"))),
-		line("WDTT_EXTERNAL_PROXY_PRESENT", deploySafeFlag(externalPresent)), line("WDTT_EXTERNAL_PROXY_ACTIVE", deploySafeFlag(deploySafeActive(ctx, "wdtt-redsocks.service") && strings.Contains(iptablesNat, "WDTT_PROXY_OUT"))),
-		line("WDTT_EXTERNAL_PROXY_KIND_NAME", profile["EXTERNAL_PROXY_KIND"]), line("WDTT_EXTERNAL_PROXY_HOST_B64", profile["EXTERNAL_PROXY_HOST_B64"]), line("WDTT_EXTERNAL_PROXY_PORT", profile["EXTERNAL_PROXY_PORT"]),
-		line("WDTT_EXTERNAL_PROXY_LOGIN_B64", profile["EXTERNAL_PROXY_LOGIN_B64"]), line("WDTT_EXTERNAL_PROXY_PASSWORD_B64", profile["EXTERNAL_PROXY_PASSWORD_B64"]),
-		line("WDTT_EXTERNAL_PROXY_PROFILE_SAVED", deploySafeFlag(profile["EXTERNAL_PROXY_HOST_B64"] != "")), line("WDTT_EXTERNAL_PROXY_SERVICE_ACTIVE", deploySafeFlag(deploySafeActive(ctx, "wdtt-redsocks.service"))),
-		line("WDTT_EXTERNAL_PROXY_ROUTE_ACTIVE", deploySafeFlag(strings.Contains(iptablesNat, "WDTT_PROXY_OUT"))), line("WDTT_EXTERNAL_PROXY_SERVICE_ENABLED", deploySafeFlag(deploySafeEnabled(ctx, "wdtt-redsocks.service"))),
-		line("WDTT_WG_PRESENT", deploySafeFlag(wgPresent)), line("WDTT_WG_ACTIVE", deploySafeFlag(deploySafeActive(ctx, "wdtt-wg-exit.service") && strings.Contains(route100, "default"))),
-		line("WDTT_WG_VPS_HOST_B64", profile["WG_VPS_HOST_B64"]), line("WDTT_WG_VPS_SSH_PORT", profile["WG_VPS_SSH_PORT"]), line("WDTT_WG_VPS_USER_B64", profile["WG_VPS_USER_B64"]),
-		line("WDTT_WG_VPS_PASSWORD_B64", ""), line("WDTT_WG_VPS_PORT", profile["WG_VPS_PORT"]), line("WDTT_WG_VPS_DNS_B64", profile["WG_VPS_DNS_B64"]),
-		line("WDTT_WARP_PRESENT", deploySafeFlag(mode == "warp_free" || fileExists("/etc/wdtt-plus/warp/wgcf-profile.conf"))), line("WDTT_WARP_MTU", warpSelection["WARP_MTU"]), line("WDTT_IMPORTED_WG_CONFIG_B64", profile["IMPORTED_WG_CONFIG_B64"]),
-		line("WDTT_WG_INTERFACE_ACTIVE", deploySafeFlag(deploySafeCommand(ctx, "wg", "show", "wg-wdtt-exit") != "")), line("WDTT_WG_SERVICE_ACTIVE", deploySafeFlag(deploySafeActive(ctx, "wdtt-wg-exit.service"))),
-		line("WDTT_WG_POLICY_RULE_ACTIVE", deploySafeFlag(strings.Contains(ipRules, "lookup 100") || strings.Contains(ipRules, "lookup wdtt-exit"))),
-		line("WDTT_WG_DEFAULT_ROUTE_ACTIVE", deploySafeFlag(strings.Contains(route100, "default") && strings.Contains(route100, "wg-wdtt-exit"))),
-		line("WDTT_WG_NAT_ACTIVE", deploySafeFlag(strings.Contains(iptablesNat, "WDTT_EXIT") && strings.Contains(iptablesNat, "MASQUERADE"))),
-		line("WDTT_WG_OWNER_MODE", wgOwner), line("WDTT_WG_CONFIG_OWNER_MODE", wgConfigOwner), line("WDTT_WG_MATCHES_WARP", deploySafeFlag(mode == "warp_free" && wgPresent)),
-		line("WDTT_WG_SERVICE_ENABLED", deploySafeFlag(deploySafeEnabled(ctx, "wdtt-wg-exit.service"))),
-		line("WDTT_TUN_INTERFACE_B64", deploySafeB64(tunInterface)), line("WDTT_TUN_PROFILE_SAVED", deploySafeFlag(profile["TUN_INTERFACE_B64"] != "")), line("WDTT_TUN_PRESENT", deploySafeFlag(tunPresent)),
-		line("WDTT_TUN_INTERFACE_ACTIVE", deploySafeFlag(tunInterface != "" && deploySafeFileFirstLine(filepath.Join("/sys/class/net", tunInterface, "operstate")) == "up")),
-		line("WDTT_TUN_SERVICE_ACTIVE", deploySafeFlag(deploySafeActive(ctx, "wdtt-tun-exit.service"))), line("WDTT_TUN_SERVICE_ENABLED", deploySafeFlag(deploySafeEnabled(ctx, "wdtt-tun-exit.service"))),
-		line("WDTT_TUN_POLICY_RULE_ACTIVE", deploySafeFlag(strings.Contains(ipRules, "lookup 110"))), line("WDTT_TUN_DEFAULT_ROUTE_ACTIVE", deploySafeFlag(strings.Contains(route110, "default") && (tunInterface == "" || strings.Contains(route110, tunInterface)))),
-		line("WDTT_TUN_FAIL_CLOSED_ACTIVE", deploySafeFlag(strings.Contains(route110, "unreachable default"))), line("WDTT_TUN_FORWARD_RULES_ACTIVE", deploySafeFlag(strings.Contains(iptablesForward, "WDTT_TUN_EXIT"))),
-		line("WDTT_TUN_IP_FORWARD_ACTIVE", deploySafeFlag(deploySafeFileFirstLine("/proc/sys/net/ipv4/ip_forward") == "1")),
-	}
-	return strings.Join(values, "\n"), nil
-}
-
-func deploySafeTunCandidates() (string, error) {
-	entries, err := os.ReadDir("/sys/class/net")
-	if err != nil {
-		return "", err
-	}
-	lines := make([]string, 0)
-	for _, entry := range entries {
-		name := entry.Name()
-		if name == "lo" || name == "wdtt0" || name == "wg-wdtt-exit" || !deploySafeInterfacePattern.MatchString(name) {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join("/sys/class/net", name, "tun_flags")); err != nil {
-			continue
-		}
-		lines = append(lines, fmt.Sprintf("WDTT_TUN_CANDIDATE=%s|%s", name, deploySafeFlag(deploySafeFileFirstLine(filepath.Join("/sys/class/net", name, "operstate")) == "up")))
-	}
-	sort.Strings(lines)
-	if len(lines) == 0 {
-		return "WDTT_TUN_CANDIDATES_EMPTY=1", nil
-	}
-	return strings.Join(lines, "\n"), nil
-}
-
-func deploySafeExistingInstall(ctx context.Context, configDir string) string {
-	return deploySafeExistingInstallAt(ctx, configDir, "/")
-}
-
-func deploySafeDiagLine(severity, title, status, details, recommendation string) string {
-	clean := func(value string) string {
-		value = strings.NewReplacer("\n", " ", "\r", " ", "|", " ").Replace(value)
-		value = strings.Join(strings.Fields(value), " ")
-		if len(value) > 700 {
-			value = value[:700]
-		}
-		return value
-	}
-	return strings.Join([]string{"WDTT_SERVER_DIAG", severity, clean(title), clean(status), clean(details), clean(recommendation)}, "|")
-}
-
-func deploySafeServerDiagnostics(ctx context.Context, configDir, dtlsPort, wgPort, clientPort string) string {
-	service := deploySafeServiceState(ctx, "wdtt.service", false)
-	severity := "WARNING"
-	if service == "active" {
-		severity = "OK"
-	}
-	lines := []string{
-		serverBackupDiagnosticLine(configDir),
-		deploySafeDiagLine("INFO", "Версия wdtt-server", wdttServerVersion,
-			"Версия работающего процесса сервера; версия приложения и запись установщика не используются.", ""),
-		deploySafeDiagLine("INFO", "Тип установки", deploySafeInstallationTypeOnHost(),
-			"Тип определяется по маркерам владельца установки. Без маркеров или при их конфликте способ установки не подтверждён.", ""),
-		deploySafeDiagLine("INFO", "Метаданные установки", "подтверждённые записи", deploySafeInstallationMetadataOnHost(), ""),
-		deploySafeDiagLine("INFO", "Состояние службы WDTT", service,
-			deploySafeCommand(ctx, "systemctl", "show", "wdtt.service", "--property=ActiveState,SubState,UnitFileState,MainPID,NRestarts,Result,ExecMainCode,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp,ExecMainExitTimestamp,MemoryCurrent,CPUUsageNSec,TasksCurrent", "--no-pager"),
-			"NRestarts считает автоматические рестарты systemd; MemoryCurrent относится к всей службе, CPUUsageNSec — накопленное время CPU. Недоступные счётчики не означают нулевую нагрузку."),
-		deploySafeDiagLine("INFO", "Нагрузка VPS", "моментальный снимок",
-			"vCPU="+deploySafeCommand(ctx, "nproc")+"; load average="+deploySafeCommand(ctx, "awk", "{print $1, $2, $3}", "/proc/loadavg"), "Load average не является процентом загрузки CPU."),
-		deploySafeDiagLine("INFO", "Время проверки на сервере", time.Now().Format(time.RFC3339),
-			"Время включает смещение часового пояса VPS. Сведения получены через работающий WDTT.", ""),
-		deploySafeDiagLine(severity, "WDTT сервер", "служба "+service,
-			fmt.Sprintf("Бинарный файл=%t, каталог настроек=%t, база доступа=%t.", fileExists("/usr/local/bin/wdtt-server"), fileExists(configDir), fileExists(filepath.Join(configDir, "passwords.json"))),
-			"Если служба не активна, проверьте журнал wdtt.service или обновите сервер с сохранением данных."),
-		deploySafeDiagLine("INFO", "Порты активного профиля", "проверка без изменений",
-			fmt.Sprintf("Ожидаются DTLS UDP %s, WireGuard UDP %s; локальный Android-порт %s проверяется на телефоне.", dtlsPort, wgPort, clientPort),
-			"При несовпадении портов проверьте настройки профиля и серверной службы."),
-		deploySafeDiagLine("INFO", "Выходной IP / прокси", deploySafeOutboundDiagnosticLabel(func() string { mode, _, _ := deploySafeOutboundMode(configDir); return mode }()),
-			strings.ReplaceAll(deploySafeOutboundReportSummary(deploySafeOutboundStatus(ctx, configDir)), "\n", "; "), "Откройте выбранный режим для отдельной функциональной проверки."),
-	}
-	return fmt.Sprintf("WDTT_DIAG_CLOCK_MS=%d\n", time.Now().UnixMilli()) + strings.Join(lines, "\n")
-}
-
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }

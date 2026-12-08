@@ -88,7 +88,7 @@ func TestInitDBFailsClosedForCorruptOrMissingDatabase(t *testing.T) {
 		if err := os.WriteFile(path, corrupt, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := initDB(dir, "owner-secret", "", "", ""); err == nil {
+		if err := initDB(dir, "owner-secret", ""); err == nil {
 			t.Fatal("initDB accepted corrupt database")
 		}
 		after, err := os.ReadFile(path)
@@ -102,7 +102,7 @@ func TestInitDBFailsClosedForCorruptOrMissingDatabase(t *testing.T) {
 
 	t.Run("missing file without explicit first-install password", func(t *testing.T) {
 		dir := t.TempDir()
-		if err := initDB(dir, "", "", "", ""); err == nil {
+		if err := initDB(dir, "", ""); err == nil {
 			t.Fatal("initDB created a database without a first-install password")
 		}
 		if _, err := os.Stat(filepath.Join(dir, "passwords.json")); !os.IsNotExist(err) {
@@ -116,7 +116,7 @@ func TestInitDBFailsClosedForCorruptOrMissingDatabase(t *testing.T) {
 		if err := persistDatabaseFile(previousPath, testDatabase("owner-secret", 2)); err != nil {
 			t.Fatal(err)
 		}
-		err := initDB(dir, "owner-secret", "", "", "")
+		err := initDB(dir, "owner-secret", "")
 		if err == nil || !strings.Contains(err.Error(), "предыдущая копия") {
 			t.Fatalf("unexpected init result: %v", err)
 		}
@@ -132,7 +132,7 @@ func TestInitDBCreatesFirstDatabaseOnlyWithExplicitPassword(t *testing.T) {
 		db, dbFile = oldDB, oldDBFile
 	})
 	dir := t.TempDir()
-	if err := initDB(dir, "owner-secret", "", "", ""); err != nil {
+	if err := initDB(dir, "owner-secret", ""); err != nil {
 		t.Fatalf("first init failed: %v", err)
 	}
 	loaded, err := loadDatabaseFile(filepath.Join(dir, "passwords.json"))
@@ -155,50 +155,11 @@ func TestInitDBPreservesStoredDNSWithoutExplicitOverride(t *testing.T) {
 	if err := persistDatabaseFile(filepath.Join(dir, "passwords.json"), stored); err != nil {
 		t.Fatal(err)
 	}
-	if err := initDB(dir, "", "", "", ""); err != nil {
+	if err := initDB(dir, "", ""); err != nil {
 		t.Fatalf("restart with stored DNS failed: %v", err)
 	}
 	if db.DNS != "1.1.1.1,1.0.0.1" || getServerDNS() != "1.1.1.1,1.0.0.1" {
 		t.Fatalf("stored DNS was replaced on restart: db=%q runtime=%q", db.DNS, getServerDNS())
-	}
-}
-
-func TestBotRuntimeCredentialsComeFromProtectedDatabaseAfterUpdate(t *testing.T) {
-	oldDB, oldDBFile := db, dbFile
-	t.Cleanup(func() {
-		db, dbFile = oldDB, oldDBFile
-	})
-	dir := t.TempDir()
-	stored := testDatabase("owner-secret", 0)
-	stored.BotToken = "stored-bot-token"
-	stored.AdminID = "123456"
-	if err := persistDatabaseFile(filepath.Join(dir, "passwords.json"), stored); err != nil {
-		t.Fatal(err)
-	}
-
-	// Version 16+ starts without secret command-line flags. The already stored
-	// values must still activate the internal bot after the service restarts.
-	if err := initDB(dir, "", "", "", ""); err != nil {
-		t.Fatalf("restart with stored bot credentials failed: %v", err)
-	}
-	token, adminID := botRuntimeCredentials()
-	if token != "stored-bot-token" || adminID != "123456" {
-		t.Fatalf("stored bot credentials were not selected: token=%t admin=%q", token != "", adminID)
-	}
-}
-
-func TestBotRuntimeCredentialsUseExplicitFirstInstallValues(t *testing.T) {
-	oldDB, oldDBFile := db, dbFile
-	t.Cleanup(func() {
-		db, dbFile = oldDB, oldDBFile
-	})
-	dir := t.TempDir()
-	if err := initDB(dir, "owner-secret", "654321", "first-install-token", ""); err != nil {
-		t.Fatalf("first install failed: %v", err)
-	}
-	token, adminID := botRuntimeCredentials()
-	if token != "first-install-token" || adminID != "654321" {
-		t.Fatalf("first-install bot credentials were not selected: token=%t admin=%q", token != "", adminID)
 	}
 }
 
@@ -208,7 +169,7 @@ func TestInitDBValidatesExplicitDNSOverride(t *testing.T) {
 		db, dbFile = oldDB, oldDBFile
 	})
 	dir := t.TempDir()
-	if err := initDB(dir, "owner-secret", "", "", "9.9.9.9, 149.112.112.112"); err != nil {
+	if err := initDB(dir, "owner-secret", "9.9.9.9, 149.112.112.112"); err != nil {
 		t.Fatalf("valid DNS override failed: %v", err)
 	}
 	if db.DNS != "9.9.9.9,149.112.112.112" {
@@ -216,7 +177,7 @@ func TestInitDBValidatesExplicitDNSOverride(t *testing.T) {
 	}
 
 	dir = t.TempDir()
-	if err := initDB(dir, "owner-secret", "", "", "invalid DNS"); err == nil {
+	if err := initDB(dir, "owner-secret", "invalid DNS"); err == nil {
 		t.Fatal("invalid DNS override was accepted")
 	}
 }

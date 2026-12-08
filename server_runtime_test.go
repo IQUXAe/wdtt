@@ -6,13 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -588,93 +586,6 @@ func TestConvertGitHubReleaseKeepsOnlyOfficialAPKs(t *testing.T) {
 	}
 }
 
-func TestParseDeploySafeStartRequestChecksDigest(t *testing.T) {
-	payload := []byte(`{"main_password":"secret","args":["list"]}`)
-	sum := sha256.Sum256(payload)
-	digest := hex.EncodeToString(sum[:])
-	packet := []byte(deploySafeRequestPrefix + "request-1234|" + digest + "|" + base64.RawURLEncoding.EncodeToString(payload))
-	request, ok := parseDeploySafeStartRequest(packet)
-	if !ok || request.requestID != "request-1234" || string(request.payload) != string(payload) {
-		t.Fatalf("valid request rejected: %#v, ok=%v", request, ok)
-	}
-	packet[len(packet)-1] ^= 1
-	if _, ok := parseDeploySafeStartRequest(packet); ok {
-		t.Fatal("corrupted request accepted")
-	}
-}
-
-func TestRelayedDeployAdminAllowlist(t *testing.T) {
-	allowed := [][]string{
-		{"list"},
-		{"details", "--password", "client-secret"},
-		{"backup-status"},
-		{"backup-verify", "--id", "20260909T010203Z-012345abcdef"},
-		{"backup-export", "--id", "20260909T010203Z-012345abcdef"},
-		{"backup-create", "--reason", "manual"},
-		{"safe-inspect", "outbound-status"},
-		{"safe-inspect", "server-diagnostics", "56000", "56001", "9000"},
-		{"safe-inspect", "check-tun", "tun0"},
-		{"safe-inspect", "check-local-proxy", "1080", "login", "password"},
-		{"safe-inspect", "check-external-proxy", "Socks5", "proxy.example", "1080", "", ""},
-		{"safe-inspect", "database-snapshot"},
-		{"safe-inspect", "config-export", "true"},
-	}
-	for _, args := range allowed {
-		if !isRelayedDeployAdminCommandAllowed(args) {
-			t.Fatalf("safe command rejected: %#v", args)
-		}
-	}
-	blocked := [][]string{
-		{"restart"},
-		{"delete", "--password", "client-secret"},
-		{"backup-delete", "--id", "20260909T010203Z-012345abcdef"},
-		{"backup-create", "--reason", "pre_restore"},
-		{"backup-verify", "--id", "../../etc/shadow"},
-		{"safe-inspect", "run", "rm", "-rf", "/"},
-		{"safe-inspect", "check-tun", "tun0;reboot"},
-		{"safe-inspect", "check-external-proxy", "Socks5", "https://proxy.example", "1080", "", ""},
-		{"safe-inspect", "config-export", "yes"},
-	}
-	for _, args := range blocked {
-		if isRelayedDeployAdminCommandAllowed(args) {
-			t.Fatalf("unsafe command accepted: %#v", args)
-		}
-	}
-}
-
-func TestRelayedDeployReadOnlyCardsReturnCurrentServerState(t *testing.T) {
-	configDir := t.TempDir()
-	if err := os.WriteFile(
-		filepath.Join(configDir, "passwords.json"),
-		[]byte(`{"main_password":"owner-secret","passwords":{},"devices":{}}`),
-		0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
-	for _, args := range [][]string{
-		{"list"},
-		{"backup-status"},
-		{"safe-inspect", "database-snapshot"},
-		{"safe-inspect", "config-export", "false"},
-	} {
-		request, err := json.Marshal(adminRequest{MainPassword: "owner-secret", Args: args})
-		if err != nil {
-			t.Fatal(err)
-		}
-		response, err := executeDeploySafeAdminRequest(configDir, nil, request)
-		if err != nil {
-			t.Fatalf("args=%v: %v", args, err)
-		}
-		var decoded adminResponse
-		if err := json.Unmarshal(response, &decoded); err != nil {
-			t.Fatalf("args=%v response=%q: %v", args, response, err)
-		}
-		if !decoded.OK {
-			t.Fatalf("args=%v response=%+v", args, decoded)
-		}
-	}
-}
-
 func TestParseOpaqueHTTPSRequest(t *testing.T) {
 	packet := strings.Join([]string{
 		"WDTT_HTTPS_POST1",
@@ -713,52 +624,5 @@ func TestOpaqueHTTPSAddressPolicyRejectsLocalNetworks(t *testing.T) {
 	}
 	if !isPublicOpaqueHTTPSAddress(netip.MustParseAddr("1.1.1.1")) {
 		t.Fatal("public address rejected")
-	}
-}
-
-func TestParseDeploySafeChunkRequestRejectsBounds(t *testing.T) {
-	digest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	valid := []byte(deploySafeChunkRequestPrefix + "chunk-1234|request-1234|0|16384|" + digest)
-	if request, ok := parseDeploySafeChunkRequest(valid); !ok || request.length != 16384 {
-		t.Fatalf("valid chunk request rejected: %#v, ok=%v", request, ok)
-	}
-	tooLarge := []byte(deploySafeChunkRequestPrefix + "chunk-1234|request-1234|0|32769|" + digest)
-	if _, ok := parseDeploySafeChunkRequest(tooLarge); ok {
-		t.Fatal("oversized chunk request accepted")
-	}
-}
-
-func TestDeploySafeConfigExportReadsOnlyBoundedRegularFiles(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "passwords.json"), []byte(`{"main_password":"secret","passwords":{},"devices":{}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "wg-keys.dat"), []byte("private\npublic\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	payload, err := deploySafeConfigExport(dir, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var document map[string]string
-	if err := json.Unmarshal([]byte(payload), &document); err != nil {
-		t.Fatal(err)
-	}
-	if document["passwords_b64"] == "" || document["wg_keys_b64"] == "" || document["backup_policy_b64"] == "" {
-		t.Fatalf("incomplete export: %#v", document)
-	}
-
-	outside := filepath.Join(t.TempDir(), "outside.json")
-	if err := os.WriteFile(outside, []byte(`{"main_password":"leak"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(dir, "passwords.json")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(dir, "passwords.json")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := deploySafeConfigExport(dir, false); err == nil {
-		t.Fatal("symbolic-link database was accepted")
 	}
 }

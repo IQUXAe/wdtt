@@ -165,11 +165,8 @@ func (b *tokenBucket) refill(now time.Time) {
 }
 
 type accessRuntime struct {
-	quotaEnabled       atomic.Bool
-	limitStorageFailed atomic.Bool
-	limitStorageRetry  atomic.Int64
-	identity           accessIdentity
-	activeWorkers      int
+	identity       accessIdentity
+	activeWorkers  int
 	everConnected      bool
 	disconnectedAt     time.Time
 	currentDevice      string

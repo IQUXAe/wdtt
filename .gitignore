@@ -36,6 +36,7 @@ app/src/main/jniLibs/
 # ===== Server binary =====
 app/src/main/assets/server
 server
+/wg-turn-client
 
 # ===== Keystore / Secrets =====
 *.keystore
@@ -63,6 +64,7 @@ secrets*.json
 .codex-local
 .codex-local/
 AGENTS.md
+agents.md
 /docs/*
 !/docs/icon-sources/
 /docs/icon-sources/*
