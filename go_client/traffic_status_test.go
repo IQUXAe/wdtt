@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"wdtt.local/proto"
 )
 
 func TestTrafficStatusRequiresExplicitAuthenticatedCapability(t *testing.T) {
@@ -113,7 +114,7 @@ func TestTrafficStatusKeepsRecoveryControlPacketsUsable(t *testing.T) {
 	tracker.blocked.Store(true)
 	tracker.uploadBlocked.Store(true)
 	for _, packet := range [][]byte{
-		[]byte(trafficStatusPrefix + "1"), {keepaliveByte},
+		[]byte(trafficStatusPrefix + "1"), {proto.KeepaliveByte},
 	} {
 		if tracker.blocksPacket(packet) {
 			t.Fatal("quota blocked recovery/control RPC")
@@ -137,7 +138,7 @@ func TestDownloadQuotaDoesNotBlockUploadOrRecovery(t *testing.T) {
 	}
 	d.trafficStatus.request(time.Now().Add(trafficStatusPollInterval))
 	d.handleTrafficStatus([]byte(trafficStatusPrefix + "2|quota_upload_exhausted"))
-	if !d.trafficStatus.blocksPacket([]byte{4, 0, 0, 0, 1}) || d.trafficStatus.blocksPacket([]byte{keepaliveByte}) {
+	if !d.trafficStatus.blocksPacket([]byte{4, 0, 0, 0, 1}) || d.trafficStatus.blocksPacket([]byte{proto.KeepaliveByte}) {
 		t.Fatal("upload/control policy incorrect")
 	}
 }

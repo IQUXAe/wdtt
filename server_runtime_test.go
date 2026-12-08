@@ -9,12 +9,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-)
 
-type singlePacketConn struct {
-	packet []byte
-	remote net.Addr
-}
+	"wdtt.local/proto"
+)
 
 type generationLeaseConn struct {
 	deadlineSet atomic.Bool
@@ -28,17 +25,6 @@ func (c *generationLeaseConn) RemoteAddr() net.Addr             { return &net.UD
 func (c *generationLeaseConn) SetDeadline(time.Time) error      { c.deadlineSet.Store(true); return nil }
 func (c *generationLeaseConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *generationLeaseConn) SetWriteDeadline(time.Time) error { return nil }
-
-func (c *singlePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	return copy(p, c.packet), c.remote, nil
-}
-
-func (c *singlePacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
-func (c *singlePacketConn) Close() error                              { return nil }
-func (c *singlePacketConn) LocalAddr() net.Addr                       { return &net.UDPAddr{} }
-func (c *singlePacketConn) SetDeadline(time.Time) error               { return nil }
-func (c *singlePacketConn) SetReadDeadline(time.Time) error           { return nil }
-func (c *singlePacketConn) SetWriteDeadline(time.Time) error          { return nil }
 
 func TestDeviceLogRefIsStableAndDoesNotExposeIdentifier(t *testing.T) {
 	deviceID := "android-private-device-identifier"
@@ -57,17 +43,17 @@ func TestWrapKeyStoreReturnsAuthenticatedAccessIdentity(t *testing.T) {
 	if err := store.SetPasswords("owner-secret", []string{"client-secret"}); err != nil {
 		t.Fatal(err)
 	}
-	key, err := deriveWrapKey("client-secret")
+	key, err := proto.DeriveWrapKey("client-secret")
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload := []byte("dtls handshake packet")
-	wire, err := obfsWrapPacket(key, payload, NewObfsConfig(), NewObfsState())
+	payload := []byte("GETCONF:9000|dev1|client-secret")
+	wire, err := proto.SealControl(nil, key, payload, proto.NewObfsConfig(), proto.NewObfsState())
 	if err != nil {
 		t.Fatal(err)
 	}
 	dst := make([]byte, 256)
-	selectedKey, identity, n, err := store.Unwrap(wire, dst)
+	selectedKey, identity, n, err := store.OpenControl(wire, dst)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,43 +65,6 @@ func TestWrapKeyStoreReturnsAuthenticatedAccessIdentity(t *testing.T) {
 	}
 	if string(selectedKey) != string(key) {
 		t.Fatal("selected key differs from authenticated key")
-	}
-}
-
-func TestWrapIdentityBecomesAvailableAfterFirstRead(t *testing.T) {
-	store := newWrapKeyStore()
-	if err := store.SetPasswords("owner-secret", []string{"client-secret"}); err != nil {
-		t.Fatal(err)
-	}
-	key, err := deriveWrapKey("client-secret")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wire, err := obfsWrapPacket(key, []byte("client hello"), NewObfsConfig(), NewObfsState())
-	if err != nil {
-		t.Fatal(err)
-	}
-	remote := &net.UDPAddr{IP: net.ParseIP("192.0.2.10"), Port: 42000}
-	conn := &wrapPacketConn{
-		inner: &singlePacketConn{packet: wire, remote: remote},
-		keys:  store,
-	}
-	if _, ok := wrappedIdentity(remote); ok {
-		t.Fatal("identity unexpectedly existed before the first WRAP read")
-	}
-	plain := make([]byte, 256)
-	if _, _, err := conn.ReadFrom(plain); err != nil {
-		t.Fatal(err)
-	}
-	identity, ok := wrappedIdentity(remote)
-	if !ok || identity.password != "client-secret" {
-		t.Fatalf("identity was not registered by the first WRAP read: %#v", identity)
-	}
-	if err := conn.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := wrappedIdentity(remote); ok {
-		t.Fatal("identity remained registered after closing the connection")
 	}
 }
 
@@ -423,5 +372,65 @@ func TestLinuxRuntimeReaders(t *testing.T) {
 	}
 	if _, err := readProcUDPDrops(); err != nil {
 		t.Fatalf("readProcUDPDrops: %v", err)
+	}
+}
+
+func TestParseGetConfRequestAndServerSessionSender(t *testing.T) {
+	req, ok := parseGetConfRequest("GETCONF:9001|dev-123|secret|{\"name\":\"Phone\"}|session-token-123456|W1:2:3")
+	if !ok {
+		t.Fatal("parseGetConfRequest rejected valid GETCONF")
+	}
+	if req.clientPort != "9001" || req.deviceID != "dev-123" || req.password != "secret" || len(req.workerRef) != 1 {
+		t.Fatalf("unexpected parsed request: %#v", req)
+	}
+	if _, ok := parseGetConfRequest("GETCONF:9001|dev|pass||session|badref"); ok {
+		t.Fatal("parseGetConfRequest accepted invalid worker ref")
+	}
+
+	key, err := proto.DeriveWrapKey("secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverConn.Close()
+	clientConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientConn.Close()
+
+	sender := newServerSessionSender(serverConn, clientConn.LocalAddr(), key)
+	if err := sender.sendControl([]byte("[Interface]\nPrivateKey=abc")); err != nil {
+		t.Fatalf("sendControl: %v", err)
+	}
+	wgPkt := make([]byte, 64)
+	wgPkt[0] = 4
+	if err := sender.sendData(wgPkt); err != nil {
+		t.Fatalf("sendData: %v", err)
+	}
+
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+	plain := make([]byte, 2048)
+
+	n, _, err := clientConn.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("read control: %v", err)
+	}
+	m, err := proto.OpenControl(key, buf[:n], plain)
+	if err != nil || string(plain[:m]) != "[Interface]\nPrivateKey=abc" {
+		t.Fatalf("control mismatch: err=%v got=%q", err, plain[:m])
+	}
+
+	n, _, err = clientConn.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("read data: %v", err)
+	}
+	m, err = proto.UnmaskData(key, buf[:n], plain)
+	if err != nil || m != len(wgPkt) || !proto.IsWireGuardPacket(plain[:m]) {
+		t.Fatalf("data mismatch: err=%v len=%d", err, m)
 	}
 }

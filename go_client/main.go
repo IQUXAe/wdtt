@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"wdtt.local/proto"
 )
 
 const startupConfigPrefix = "START_CONFIG|"
@@ -416,7 +417,7 @@ func main() {
 	}
 
 	// WRAP key
-	wrapKey, err := deriveWrapKey(*connPassword)
+	wrapKey, err := proto.DeriveWrapKey(*connPassword)
 	if err != nil {
 		log.Fatalf("[КЛИЕНТ] WRAP key derive: %v", err)
 	}
@@ -514,8 +515,8 @@ func main() {
 	numGroups := *numW / workersPerGroup
 
 	wrapStatus := "OFF"
-	if len(wrapKey) == wrapKeyLen {
-		wrapStatus = "ON (password HKDF + RTP AEAD)"
+	if len(wrapKey) == proto.WrapKeyLen {
+		wrapStatus = "ON (password HKDF + RTP obfs)"
 	}
 
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
@@ -524,7 +525,7 @@ func main() {
 	log.Printf("[КЛИЕНТ] Слушаю: %s | Пир: %s", *listen, cleanPeerAddr)
 	log.Printf("[КЛИЕНТ] Протокол: UDP")
 	log.Printf("[КЛИЕНТ] WRAP: %s", wrapStatus)
-	log.Printf("[WRAP] Ключ выведен из пароля, режим RTP AEAD активен")
+	log.Printf("[WRAP] Ключ выведен из пароля, активен режим RTP obfs (без двойного шифрования)")
 	log.Printf("[КЛИЕНТ] Идентификатор устройства инициализирован")
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
 

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"wdtt.local/proto"
 )
 
 func TestParseConfigResponseWorkerPolicyLimit(t *testing.T) {
@@ -44,24 +46,47 @@ func TestWorkerPolicyRetriesOnlyWhenTheRequestedProfileFits(t *testing.T) {
 }
 
 func TestRequestConfigIncludesTransportSessionCompatibly(t *testing.T) {
-	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	key, err := proto.DeriveWrapKey("secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverConn.Close()
+	clientConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientConn.Close()
+
 	payload := make(chan string, 1)
 	go func() {
-		buffer := make([]byte, 4096)
-		n, err := server.Read(buffer)
+		buf := make([]byte, 4096)
+		plain := make([]byte, 4096)
+		n, remote, err := serverConn.ReadFrom(buf)
 		if err != nil {
 			payload <- "read-error"
 			return
 		}
-		payload <- string(buffer[:n])
-		_, _ = server.Write([]byte("NOCONF"))
+		m, openErr := proto.OpenControl(key, buf[:n], plain)
+		if openErr != nil {
+			payload <- "open-error"
+			return
+		}
+		payload <- string(plain[:m])
+		reply, _ := proto.SealControl(nil, key, []byte("NOCONF"), proto.NewObfsConfig(), proto.NewObfsState())
+		_, _ = serverConn.WriteTo(reply, remote)
 	}()
 
 	config, err := RequestConfig(
 		context.Background(),
-		client,
+		clientConn,
+		serverConn.LocalAddr(),
+		key,
+		proto.NewObfsConfig(),
+		proto.NewObfsState(),
 		"9000",
 		"android-device",
 		"secret",
@@ -77,16 +102,39 @@ func TestRequestConfigIncludesTransportSessionCompatibly(t *testing.T) {
 }
 
 func TestRequestConfigStopsWaitingWhenTransportIsCancelled(t *testing.T) {
-	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	key, err := proto.DeriveWrapKey("secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverConn.Close()
+	clientConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientConn.Close()
+
+	received := make(chan struct{}, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		if _, _, err := serverConn.ReadFrom(buf); err == nil {
+			close(received)
+		}
+	}()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	requestDone := make(chan error, 1)
 	go func() {
 		_, err := RequestConfig(
 			ctx,
-			client,
+			clientConn,
+			serverConn.LocalAddr(),
+			key,
+			proto.NewObfsConfig(),
+			proto.NewObfsState(),
 			"9000",
 			"android-device",
 			"secret",
@@ -96,9 +144,10 @@ func TestRequestConfigStopsWaitingWhenTransportIsCancelled(t *testing.T) {
 		requestDone <- err
 	}()
 
-	buffer := make([]byte, 4096)
-	if _, err := server.Read(buffer); err != nil {
-		t.Fatalf("server did not receive GETCONF: %v", err)
+	select {
+	case <-received:
+	case <-time.After(time.Second):
+		t.Fatal("server did not receive GETCONF")
 	}
 	cancel()
 
@@ -118,9 +167,9 @@ func TestTransportSessionNormalization(t *testing.T) {
 		t.Fatalf("generated transport session is invalid: %q", generated)
 	}
 	if normalizeTransportSession("too-short") != "" {
-		t.Fatal("short transport session was accepted")
+		t.Fatal("accepted too-short transport session")
 	}
-	if normalizeTransportSession("invalid transport session") != "" {
-		t.Fatal("transport session with spaces was accepted")
+	if normalizeTransportSession("bad|transport-session-0001") != "" {
+		t.Fatal("accepted delimiter in transport session")
 	}
 }

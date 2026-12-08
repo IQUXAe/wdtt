@@ -8,7 +8,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
 	"wdtt.local/proto"
+)
+
+const (
+	getConfTimeout       = 8 * time.Second
+	getConfRetryInterval = 1500 * time.Millisecond
 )
 
 type workerPolicyLimitError struct {
@@ -62,13 +68,7 @@ func parseConfigResponse(resp string) (string, error) {
 	return resp, nil
 }
 
-// RequestConfig запрашивает WireGuard конфиг через DTLS-соединение.
-func RequestConfig(
-	ctx context.Context,
-	conn net.Conn,
-	localPort, deviceID, password, deviceInfo, transportSession string,
-	worker ...proto.Worker,
-) (string, error) {
+func buildGetConfPayload(localPort, deviceID, password, deviceInfo, transportSession string, worker ...proto.Worker) string {
 	payload := fmt.Sprintf("GETCONF:%s|%s|%s", localPort, deviceID, password)
 	safeDeviceInfo := strings.ReplaceAll(strings.TrimSpace(deviceInfo), "|", " ")
 	safeTransportSession := normalizeTransportSession(transportSession)
@@ -81,23 +81,98 @@ func RequestConfig(
 			payload += "|" + worker[0].String()
 		}
 	}
-	if _, err := conn.Write([]byte(payload)); err != nil {
-		return "", fmt.Errorf("отправка GETCONF: %w", err)
+	return payload
+}
+
+// RequestConfig requests WireGuard config over AEAD-authenticated RTP control packets.
+func RequestConfig(
+	ctx context.Context,
+	conn net.PacketConn,
+	peer net.Addr,
+	wrapKey []byte,
+	obfsCfg *proto.ObfsConfig,
+	obfsState *proto.ObfsState,
+	localPort, deviceID, password, deviceInfo, transportSession string,
+	worker ...proto.Worker,
+) (string, error) {
+	payload := []byte(buildGetConfPayload(localPort, deviceID, password, deviceInfo, transportSession, worker...))
+
+	sendRequest := func() error {
+		wire, err := proto.SealControl(nil, wrapKey, payload, obfsCfg, obfsState)
+		if err != nil {
+			return fmt.Errorf("шифрование GETCONF: %w", err)
+		}
+		if err := conn.SetWriteDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			return fmt.Errorf("дедлайн отправки GETCONF: %w", err)
+		}
+		_, err = conn.WriteTo(wire, peer)
+		_ = conn.SetWriteDeadline(time.Time{})
+		if err != nil {
+			return fmt.Errorf("отправка GETCONF: %w", err)
+		}
+		return nil
 	}
 
-	b := make([]byte, 4096)
-	if err := conn.SetReadDeadline(time.Now().Add(15 * time.Second)); err != nil {
-		return "", fmt.Errorf("установка дедлайна: %w", err)
+	if err := sendRequest(); err != nil {
+		return "", err
 	}
+
 	stopRead := context.AfterFunc(ctx, func() {
 		_ = conn.SetReadDeadline(time.Now())
 	})
 	defer stopRead()
-	n, err := conn.Read(b)
-	_ = conn.SetReadDeadline(time.Time{})
-	if err != nil {
-		return "", fmt.Errorf("чтение ответа конфига: %w", err)
-	}
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 
-	return parseConfigResponse(string(b[:n]))
+	overallDeadline := time.Now().Add(getConfTimeout)
+	nextRetry := time.Now().Add(getConfRetryInterval)
+	wireBuf := make([]byte, 4096)
+	plainBuf := make([]byte, 4096)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("отмена ожидания конфига: %w", err)
+		}
+		now := time.Now()
+		if !now.Before(overallDeadline) {
+			return "", fmt.Errorf("WRAP_AUTH_TIMEOUT: сервер не ответил на GETCONF")
+		}
+		readDeadline := nextRetry
+		if overallDeadline.Before(readDeadline) {
+			readDeadline = overallDeadline
+		}
+		if err := conn.SetReadDeadline(readDeadline); err != nil {
+			return "", fmt.Errorf("установка дедлайна: %w", err)
+		}
+
+		n, _, err := conn.ReadFrom(wireBuf)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", fmt.Errorf("чтение ответа конфига: %w", ctx.Err())
+			}
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				if !time.Now().Before(overallDeadline) {
+					return "", fmt.Errorf("WRAP_AUTH_TIMEOUT: сервер не ответил на GETCONF")
+				}
+				if sendErr := sendRequest(); sendErr != nil {
+					return "", sendErr
+				}
+				nextRetry = time.Now().Add(getConfRetryInterval)
+				continue
+			}
+			return "", fmt.Errorf("чтение ответа конфига: %w", err)
+		}
+
+		raw := wireBuf[:n]
+		if !proto.IsControlPacket(raw) {
+			continue
+		}
+		m, openErr := proto.OpenControl(wrapKey, raw, plainBuf)
+		if openErr != nil {
+			continue
+		}
+		if m == 1 && plainBuf[0] == proto.KeepaliveByte {
+			continue
+		}
+		return parseConfigResponse(string(plainBuf[:m]))
+	}
 }

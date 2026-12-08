@@ -7,13 +7,11 @@ import (
 	"io"
 	"net"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/pion/dtls/v3"
-	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
 	"golang.org/x/net/ipv4"
+	"wdtt.local/proto"
 )
 
 type testUDPPacketWriter struct {
@@ -677,138 +675,24 @@ func TestOpportunisticUDPListenerKeepsAcceptedConnectionAfterClose(t *testing.T)
 	}
 }
 
-func TestOpportunisticUDPListenerSupportsDTLSRoundTrip(t *testing.T) {
-	transport, err := listenOpportunisticUDP(
-		"udp4",
-		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)},
-		opportunisticUDPListenConfig{
-			Backlog:        8,
-			ReadBatchSize:  8,
-			WriteBatchSize: 8,
-			WriteQueueSize: 16,
-		},
-	)
-	if err != nil {
-		t.Fatalf("listenOpportunisticUDP: %v", err)
-	}
-
-	certificate, err := selfsign.GenerateSelfSigned()
-	if err != nil {
-		t.Fatalf("GenerateSelfSigned: %v", err)
-	}
-	server, err := dtls.NewListenerWithOptions(
-		transport,
-		dtls.WithCertificates(certificate),
-		dtls.WithExtendedMasterSecret(dtls.RequireExtendedMasterSecret),
-		dtls.WithCipherSuites(dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
-	)
-	if err != nil {
-		t.Fatalf("NewListenerWithOptions: %v", err)
-	}
-	defer server.Close()
-
-	serverDone := make(chan error, 1)
-	go func() {
-		conn, acceptErr := server.Accept()
-		if acceptErr != nil {
-			serverDone <- acceptErr
-			return
-		}
-		defer conn.Close()
-		if deadlineErr := conn.SetDeadline(time.Now().Add(3 * time.Second)); deadlineErr != nil {
-			serverDone <- deadlineErr
-			return
-		}
-		buffer := make([]byte, 32)
-		n, readErr := conn.Read(buffer)
-		if readErr != nil {
-			serverDone <- readErr
-			return
-		}
-		if !bytes.Equal(buffer[:n], []byte("ping")) {
-			serverDone <- errors.New("unexpected DTLS request")
-			return
-		}
-		if _, writeErr := conn.Write([]byte("pong")); writeErr != nil {
-			serverDone <- writeErr
-			return
-		}
-		serverDone <- nil
-	}()
-
-	client, err := dtls.DialWithOptions(
-		"udp4",
-		server.Addr().(*net.UDPAddr),
-		dtls.WithCertificates(certificate),
-		dtls.WithInsecureSkipVerify(true),
-		dtls.WithExtendedMasterSecret(dtls.RequireExtendedMasterSecret),
-		dtls.WithCipherSuites(dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
-	)
-	if err != nil {
-		t.Fatalf("DialWithOptions: %v", err)
-	}
-	defer client.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err = client.HandshakeContext(ctx); err != nil {
-		t.Fatalf("HandshakeContext: %v", err)
-	}
-	if err = client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatalf("client SetDeadline: %v", err)
-	}
-	if _, err = client.Write([]byte("ping")); err != nil {
-		t.Fatalf("client Write: %v", err)
-	}
-	buffer := make([]byte, 32)
-	n, err := client.Read(buffer)
-	if err != nil {
-		t.Fatalf("client Read: %v", err)
-	}
-	if !bytes.Equal(buffer[:n], []byte("pong")) {
-		t.Fatalf("DTLS response = %q, want pong", buffer[:n])
-	}
-	select {
-	case err = <-serverDone:
-		if err != nil {
-			t.Fatalf("DTLS server: %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("DTLS server did not finish")
-	}
-}
-
-func TestOpportunisticUDPListenerSupportsWrappedDTLSRoundTrip(t *testing.T) {
+func TestOpportunisticUDPListenerSupportsObfsControlAndDataRoundTrip(t *testing.T) {
 	keys := newWrapKeyStore()
-	const password = "wrapped-dtls-test-password"
+	const password = "wrapped-obfs-test-password"
 	if err := keys.SetPasswords(password, nil); err != nil {
 		t.Fatalf("SetPasswords: %v", err)
 	}
-	packetListener, err := listenWrapped(
+	listener, err := listenWrapped(
 		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)},
 		keys,
 	)
 	if err != nil {
 		t.Fatalf("listenWrapped: %v", err)
 	}
-
-	certificate, err := selfsign.GenerateSelfSigned()
-	if err != nil {
-		t.Fatalf("GenerateSelfSigned: %v", err)
-	}
-	server, err := dtls.NewListenerWithOptions(
-		packetListener,
-		dtls.WithCertificates(certificate),
-		dtls.WithExtendedMasterSecret(dtls.RequireExtendedMasterSecret),
-		dtls.WithCipherSuites(dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
-	)
-	if err != nil {
-		t.Fatalf("NewListenerWithOptions: %v", err)
-	}
-	defer server.Close()
+	defer listener.Close()
 
 	serverDone := make(chan error, 1)
 	go func() {
-		conn, acceptErr := server.Accept()
+		conn, addr, acceptErr := listener.Accept()
 		if acceptErr != nil {
 			serverDone <- acceptErr
 			return
@@ -818,17 +702,43 @@ func TestOpportunisticUDPListenerSupportsWrappedDTLSRoundTrip(t *testing.T) {
 			serverDone <- deadlineErr
 			return
 		}
-		buffer := make([]byte, 32)
-		n, readErr := conn.Read(buffer)
+		buf := make([]byte, 2048)
+		plain := make([]byte, 2048)
+		cfg := proto.NewObfsConfig()
+		state := proto.NewObfsState()
+
+		n, _, readErr := conn.ReadFrom(buf)
 		if readErr != nil {
 			serverDone <- readErr
 			return
 		}
-		if !bytes.Equal(buffer[:n], []byte("wrapped-ping")) {
-			serverDone <- errors.New("unexpected wrapped DTLS request")
+		selectedKey, _, m, openErr := keys.OpenControl(buf[:n], plain)
+		if openErr != nil {
+			serverDone <- openErr
 			return
 		}
-		if _, writeErr := conn.Write([]byte("wrapped-pong")); writeErr != nil {
+		if !bytes.Equal(plain[:m], []byte("wrapped-ctrl-ping")) {
+			serverDone <- errors.New("unexpected control request")
+			return
+		}
+		replyCtrl, _ := proto.SealControl(nil, selectedKey, []byte("wrapped-ctrl-pong"), cfg, state)
+		if _, writeErr := conn.WriteTo(replyCtrl, addr); writeErr != nil {
+			serverDone <- writeErr
+			return
+		}
+
+		n, _, readErr = conn.ReadFrom(buf)
+		if readErr != nil {
+			serverDone <- readErr
+			return
+		}
+		m, openErr = proto.UnmaskData(selectedKey, buf[:n], plain)
+		if openErr != nil {
+			serverDone <- openErr
+			return
+		}
+		maskedPong, _ := proto.MaskData(nil, selectedKey, append([]byte("pong:"), plain[:m]...), cfg, state)
+		if _, writeErr := conn.WriteTo(maskedPong, addr); writeErr != nil {
 			serverDone <- writeErr
 			return
 		}
@@ -839,53 +749,51 @@ func TestOpportunisticUDPListenerSupportsWrappedDTLSRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client ListenUDP: %v", err)
 	}
-	key, err := deriveWrapKey(password)
+	defer clientUDP.Close()
+	_ = clientUDP.SetDeadline(time.Now().Add(3 * time.Second))
+	key, err := proto.DeriveWrapKey(password)
 	if err != nil {
-		t.Fatalf("deriveWrapKey: %v", err)
+		t.Fatalf("DeriveWrapKey: %v", err)
 	}
-	wrappedClient := &wrapPacketConn{
-		inner: clientUDP,
-		key:   key,
-	}
-	atomic.StoreInt32(&wrappedClient.selected, 1)
+	cfg := proto.NewObfsConfig()
+	state := proto.NewObfsState()
 
-	client, err := dtls.ClientWithOptions(
-		wrappedClient,
-		server.Addr(),
-		dtls.WithCertificates(certificate),
-		dtls.WithInsecureSkipVerify(true),
-		dtls.WithExtendedMasterSecret(dtls.RequireExtendedMasterSecret),
-		dtls.WithCipherSuites(dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
-	)
+	reqCtrl, _ := proto.SealControl(nil, key, []byte("wrapped-ctrl-ping"), cfg, state)
+	if _, err = clientUDP.WriteTo(reqCtrl, listener.Addr()); err != nil {
+		t.Fatalf("client ctrl WriteTo: %v", err)
+	}
+	buf := make([]byte, 2048)
+	plain := make([]byte, 2048)
+	n, _, err := clientUDP.ReadFrom(buf)
 	if err != nil {
-		t.Fatalf("ClientWithOptions: %v", err)
+		t.Fatalf("client ctrl ReadFrom: %v", err)
 	}
-	defer client.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err = client.HandshakeContext(ctx); err != nil {
-		t.Fatalf("HandshakeContext: %v", err)
+	m, err := proto.OpenControl(key, buf[:n], plain)
+	if err != nil || !bytes.Equal(plain[:m], []byte("wrapped-ctrl-pong")) {
+		t.Fatalf("ctrl reply = %q, err=%v", plain[:m], err)
 	}
-	if err = client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatalf("client SetDeadline: %v", err)
+
+	wgDummy := make([]byte, 48)
+	wgDummy[0] = 4
+	reqData, _ := proto.MaskData(nil, key, wgDummy, cfg, state)
+	if _, err = clientUDP.WriteTo(reqData, listener.Addr()); err != nil {
+		t.Fatalf("client data WriteTo: %v", err)
 	}
-	if _, err = client.Write([]byte("wrapped-ping")); err != nil {
-		t.Fatalf("client Write: %v", err)
-	}
-	buffer := make([]byte, 32)
-	n, err := client.Read(buffer)
+	n, _, err = clientUDP.ReadFrom(buf)
 	if err != nil {
-		t.Fatalf("client Read: %v", err)
+		t.Fatalf("client data ReadFrom: %v", err)
 	}
-	if !bytes.Equal(buffer[:n], []byte("wrapped-pong")) {
-		t.Fatalf("wrapped DTLS response = %q, want wrapped-pong", buffer[:n])
+	m, err = proto.UnmaskData(key, buf[:n], plain)
+	if err != nil || !bytes.Equal(plain[:m], append([]byte("pong:"), wgDummy...)) {
+		t.Fatalf("data reply mismatch: err=%v, len=%d", err, m)
 	}
+
 	select {
 	case err = <-serverDone:
 		if err != nil {
-			t.Fatalf("wrapped DTLS server: %v", err)
+			t.Fatalf("wrapped obfs server: %v", err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("wrapped DTLS server did not finish")
+		t.Fatal("wrapped obfs server did not finish")
 	}
 }

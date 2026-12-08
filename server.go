@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,20 +28,12 @@ import (
 
 	"wdtt.local/proto"
 
-	"crypto/cipher"
-
-	"github.com/pion/dtls/v3"
-	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
-	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
-	"golang.org/x/crypto/hkdf"
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/ipc"
 	"golang.zx2c4.com/wireguard/tun"
-
-	dtlsnet "github.com/pion/dtls/v3/pkg/net"
 )
 
 const (
@@ -54,9 +45,7 @@ const (
 	defaultDNS            = "1.1.1.1"
 	wgMTU                 = 1280
 	keepalive             = 25
-	dtlsKeepaliveByte     = 0xFF
-	dtlsClientIdleTimeout = 90 * time.Second
-	multipathRelayHello   = "WDTT_MUX1"
+	clientIdleTimeout     = 90 * time.Second
 	multipathRelayChunk   = 16
 )
 
@@ -480,40 +469,12 @@ func newWrapKeyStore() *wrapKeyStore {
 	return &wrapKeyStore{}
 }
 
-func deriveWrapKey(password string) ([]byte, error) {
-	if password == "" {
-		return nil, errors.New("empty password")
-	}
-	key := make([]byte, wrapKeyLen)
-	reader := hkdf.New(
-		sha256.New,
-		[]byte(password),
-		[]byte("WDTT-WRAP-v1"),
-		[]byte("rtp-obfs/chacha20poly1305"),
-	)
-	if _, err := io.ReadFull(reader, key); err != nil {
-		return nil, fmt.Errorf("derive wrap key: %w", err)
-	}
-	return key, nil
-}
-
-func wrapKeyID(password string) string {
-	sum := sha256.Sum256([]byte("WDTT-WRAP-ID-v1\x00" + password))
-	return hex.EncodeToString(sum[:8])
-}
-
-func zeroBytes(b []byte) {
-	for i := range b {
-		b[i] = 0
-	}
-}
-
 func (s *wrapKeyStore) SetPasswords(mainPassword string, generated []string) error {
 	next := make([]wrapKeyEntry, 0, len(generated)+1)
 	seen := make(map[string]struct{}, len(generated)+1)
 
 	if mainPassword != "" {
-		key, err := deriveWrapKey(mainPassword)
+		key, err := proto.DeriveWrapKey(mainPassword)
 		if err != nil {
 			return err
 		}
@@ -528,14 +489,14 @@ func (s *wrapKeyStore) SetPasswords(mainPassword string, generated []string) err
 		if password == "" {
 			continue
 		}
-		id := "pass:" + wrapKeyID(password)
+		id := "pass:" + proto.WrapKeyID(password)
 		if _, exists := seen[id]; exists {
 			continue
 		}
-		key, err := deriveWrapKey(password)
+		key, err := proto.DeriveWrapKey(password)
 		if err != nil {
 			for _, entry := range next {
-				zeroBytes(entry.key)
+				proto.ZeroBytes(entry.key)
 			}
 			return err
 		}
@@ -551,24 +512,24 @@ func (s *wrapKeyStore) SetPasswords(mainPassword string, generated []string) err
 	s.entries = next
 	s.mu.Unlock()
 	for _, entry := range old {
-		aeadCache.Delete(string(entry.key))
-		zeroBytes(entry.key)
+		proto.EvictAEADCache(entry.key)
+		proto.ZeroBytes(entry.key)
 	}
 	return nil
 }
 
 func (s *wrapKeyStore) AddPassword(password string) error {
-	key, err := deriveWrapKey(password)
+	key, err := proto.DeriveWrapKey(password)
 	if err != nil {
 		return err
 	}
-	id := "pass:" + wrapKeyID(password)
+	id := "pass:" + proto.WrapKeyID(password)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, entry := range s.entries {
 		if entry.identity.id == id {
-			zeroBytes(key)
+			proto.ZeroBytes(key)
 			return nil
 		}
 	}
@@ -580,7 +541,7 @@ func (s *wrapKeyStore) AddPassword(password string) error {
 }
 
 func (s *wrapKeyStore) RemovePassword(password string) {
-	id := "pass:" + wrapKeyID(password)
+	id := "pass:" + proto.WrapKeyID(password)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -588,8 +549,8 @@ func (s *wrapKeyStore) RemovePassword(password string) {
 		if entry.identity.id != id {
 			continue
 		}
-		aeadCache.Delete(string(entry.key))
-		zeroBytes(entry.key)
+		proto.EvictAEADCache(entry.key)
+		proto.ZeroBytes(entry.key)
 		copy(s.entries[i:], s.entries[i+1:])
 		s.entries[len(s.entries)-1] = wrapKeyEntry{}
 		s.entries = s.entries[:len(s.entries)-1]
@@ -603,9 +564,9 @@ func (s *wrapKeyStore) Count() int {
 	return len(s.entries)
 }
 
-func (s *wrapKeyStore) Unwrap(raw, dst []byte) ([]byte, accessIdentity, int, error) {
-	if !obfsIsRTPPacket(raw) {
-		return nil, accessIdentity{}, 0, errors.New("wrap: non-obfs packet")
+func (s *wrapKeyStore) OpenControl(raw, dst []byte) ([]byte, accessIdentity, int, error) {
+	if !proto.IsControlPacket(raw) {
+		return nil, accessIdentity{}, 0, errors.New("wrap: non-control packet")
 	}
 
 	s.mu.RLock()
@@ -614,7 +575,7 @@ func (s *wrapKeyStore) Unwrap(raw, dst []byte) ([]byte, accessIdentity, int, err
 		return nil, accessIdentity{}, 0, errors.New("wrap: no active keys")
 	}
 	for _, entry := range s.entries {
-		m, err := obfsUnwrapPacket(entry.key, raw, dst)
+		m, err := proto.OpenControl(entry.key, raw, dst)
 		if err == nil {
 			return append([]byte(nil), entry.key...), entry.identity, m, nil
 		}
@@ -1168,7 +1129,7 @@ func syncPersistedPeersToWG(_ wgDevice) {
 
 var bufPool = sync.Pool{
 	New: func() interface{} {
-		b := make([]byte, 1600)
+		b := make([]byte, 2048)
 		return &b
 	},
 }
@@ -1549,15 +1510,15 @@ func main() {
 		return
 	}
 
-	listen := flag.String("listen", "0.0.0.0:56000", "DTLS адрес")
+	listen := flag.String("listen", "0.0.0.0:56000", "UDP адрес транспорта")
 	wgPort := flag.Int("wg-port", defaultInternalWGPort, "WireGuard UDP порт")
 	configDir := flag.String("config-dir", "/etc/wdtt", "директория конфигурации")
 	mainPass := flag.String("password", "", "пароль владельца")
 	dnsValue := flag.String("dns", "", "начальный DNS для WireGuard-клиентов; существующая база имеет приоритет")
 	maxPasswordsFlag := flag.Int("max-passwords", defaultMaxGeneratedPasswords, "максимум активных сгенерированных паролей")
-	maxWorkersFlag := flag.Int("max-workers-per-access", defaultMaxWorkersPerAccess, "максимум одновременных DTLS-воркеров одного доступа; 0 отключает лимит")
-	maxHandshakesFlag := flag.Int("max-handshakes", defaultMaxHandshakes, "максимум одновременных DTLS-рукопожатий")
-	handshakeRateFlag := flag.Float64("handshake-rate", defaultHandshakeRate, "допустимые DTLS-рукопожатия в секунду")
+	maxWorkersFlag := flag.Int("max-workers-per-access", defaultMaxWorkersPerAccess, "максимум одновременных воркеров одного доступа; 0 отключает лимит")
+	maxHandshakesFlag := flag.Int("max-handshakes", defaultMaxHandshakes, "максимум одновременных регистраций")
+	handshakeRateFlag := flag.Float64("handshake-rate", defaultHandshakeRate, "допустимые регистрации в секунду")
 	clientMbpsFlag := flag.Float64("max-client-mbps", defaultClientMbps, "общий лимит Мбит/с на один доступ; 0 отключает")
 	wgBackendFlag := flag.String("wg-backend", "auto", "WireGuard backend: auto, kernel или userspace")
 	networkCleanupFlag := flag.Bool("network-cleanup", false, "восстановить только подтверждённые сетевые изменения остановленного WDTT")
@@ -1685,32 +1646,29 @@ func main() {
 	go systemMetricsLoop(ctx)
 	go expiredPasswordJanitor(ctx, wgDev)
 
-	addr, _ := net.ResolveUDPAddr("udp", *listen)
-	cert, _ := selfsign.GenerateSelfSigned()
+	addr, err := net.ResolveUDPAddr("udp", *listen)
+	if err != nil {
+		log.Fatalf("[UDP] %v", err)
+	}
 	if serverWrapKeys.Count() == 0 {
 		log.Fatalf("[WRAP] нет активных паролей для WRAP")
 	}
 
-	wrapListener, err := listenWrapped(addr, serverWrapKeys)
+	listener, err := listenWrapped(addr, serverWrapKeys)
 	if err != nil {
 		log.Fatalf("[WRAP] %v", err)
 	}
-
-	listener, err := dtls.NewListenerWithOptions(wrapListener, dtls.WithCertificates(cert), dtls.WithExtendedMasterSecret(dtls.RequireExtendedMasterSecret), dtls.WithCipherSuites(dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256), dtls.WithConnectionIDGenerator(dtls.RandomCIDGenerator(8)))
-	if err != nil {
-		log.Fatalf("[DTLS] %v", err)
-	}
-	context.AfterFunc(ctx, func() { listener.Close() })
+	context.AfterFunc(ctx, func() { _ = listener.Close() })
 
 	wgEndpoint := fmt.Sprintf("127.0.0.1:%d", *wgPort)
 
-	log.Printf("   DTLS: %s | WG: %s | NAT: %s", *listen, wgEndpoint, natType)
-	log.Printf("   WRAP: password HKDF + RTP AEAD | keys: %d", serverWrapKeys.Count())
+	log.Printf("   UDP: %s | WG: %s | NAT: %s", *listen, wgEndpoint, natType)
+	log.Printf("   OBFS: RTP OPUS (control AEAD + data ChaCha20 XOR) | keys: %d", serverWrapKeys.Count())
 	log.Println("[SERVER] Готов")
 
 	var wg sync.WaitGroup
 	for {
-		dtlsConn, err := listener.Accept()
+		pc, remoteAddr, err := listener.Accept()
 		if err != nil {
 			select {
 			case <-ctx.Done():
@@ -1721,791 +1679,517 @@ func main() {
 			continue
 		}
 		wg.Add(1)
-		go func(c net.Conn) {
+		go func(conn net.PacketConn, remote net.Addr) {
 			defer wg.Done()
-			defer c.Close()
-			handleConn(ctx, c, wgEndpoint, wgDev, keys, *configDir)
-		}(dtlsConn)
+			defer conn.Close()
+			handleConn(ctx, conn, remote, wgEndpoint, wgDev, keys)
+		}(pc, remoteAddr)
 	}
 }
 
 // ==================== Обработка соединений ====================
 
-func denyExpiredAccess(clientConn net.Conn, identity accessIdentity) {
-	if clientConn == nil || !identity.valid() || identity.isMain {
-		return
+type serverSessionSender struct {
+	conn      net.PacketConn
+	remote    net.Addr
+	key       []byte
+	obfsCfg   *proto.ObfsConfig
+	obfsWrite *proto.ObfsState
+
+	mu  sync.Mutex
+	buf []byte
+}
+
+func newServerSessionSender(conn net.PacketConn, remote net.Addr, key []byte) *serverSessionSender {
+	return &serverSessionSender{
+		conn:      conn,
+		remote:    remote,
+		key:       key,
+		obfsCfg:   proto.NewObfsConfig(),
+		obfsWrite: proto.NewObfsState(),
+		buf:       make([]byte, 0, 2048),
 	}
-	_ = clientConn.SetReadDeadline(time.Now().Add(15 * time.Second))
-	buf := make([]byte, 4096)
-	n, err := clientConn.Read(buf)
-	_ = clientConn.SetReadDeadline(time.Time{})
+}
+
+func (s *serverSessionSender) sendControl(payload []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	wire, err := proto.SealControl(s.buf[:0], s.key, payload, s.obfsCfg, s.obfsWrite)
 	if err != nil {
+		return err
+	}
+	s.buf = wire[:0]
+	_ = s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err = s.conn.WriteTo(wire, s.remote)
+	_ = s.conn.SetWriteDeadline(time.Time{})
+	return err
+}
+
+func (s *serverSessionSender) sendData(wgPacket []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	wire, err := proto.MaskData(s.buf[:0], s.key, wgPacket, s.obfsCfg, s.obfsWrite)
+	if err != nil {
+		return err
+	}
+	s.buf = wire[:0]
+	_ = s.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, err = s.conn.WriteTo(wire, s.remote)
+	_ = s.conn.SetWriteDeadline(time.Time{})
+	return err
+}
+
+func denyExpiredAccess(sender *serverSessionSender, identity accessIdentity, request string) {
+	if sender == nil || !identity.valid() || identity.isMain {
 		return
 	}
-	request := strings.TrimSpace(string(buf[:n]))
 	if !strings.HasPrefix(request, "GETCONF:") {
 		return
 	}
 	parts := strings.Split(strings.TrimSpace(strings.TrimPrefix(request, "GETCONF:")), "|")
 	if len(parts) < 3 || parts[2] != identity.password {
-		_, _ = clientConn.Write([]byte("DENIED:wrong_password"))
+		_ = sender.sendControl([]byte("DENIED:wrong_password"))
 		return
 	}
-	_, _ = clientConn.Write([]byte("DENIED:expired"))
+	_ = sender.sendControl([]byte("DENIED:expired"))
 }
 
-func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgDev wgDevice, keys *wgKeys, configDir string) {
+type parsedGetConf struct {
+	clientPort       string
+	deviceID         string
+	password         string
+	deviceInfo       deviceInfoPayload
+	transportSession string
+	workerRef        []proto.Worker
+}
+
+func parseGetConfRequest(raw string) (parsedGetConf, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "GETCONF:") {
+		return parsedGetConf{}, false
+	}
+	parts := strings.Split(strings.TrimSpace(strings.TrimPrefix(trimmed, "GETCONF:")), "|")
+	req := parsedGetConf{
+		clientPort: "9000",
+		deviceID:   "unknown",
+	}
+	if len(parts) > 0 {
+		req.clientPort = parts[0]
+	}
+	if len(parts) > 1 {
+		req.deviceID = parts[1]
+	}
+	if len(parts) > 2 {
+		req.password = parts[2]
+	}
+	if len(parts) > 3 {
+		req.deviceInfo = parseDeviceInfoPayload(parts[3])
+	}
+	if len(parts) > 4 {
+		req.transportSession = strings.TrimSpace(parts[4])
+	}
+	if len(parts) > 5 {
+		ref, valid := proto.ParseWorker(parts[5])
+		if !valid || req.transportSession == "" {
+			return parsedGetConf{}, false
+		}
+		req.workerRef = append(req.workerRef, ref)
+	}
+	return req, true
+}
+
+func authorizeGetConf(req parsedGetConf, identity accessIdentity, remoteIP string, keys *wgKeys) (*ClientDevice, string, string, bool) {
+	if req.password != identity.password {
+		atomic.AddInt64(&handshakeFailures, 1)
+		return nil, "DENIED:wrong_password", "", false
+	}
+	nowUnix := time.Now().Unix()
+
+	dbMutex.Lock()
+	defer dbMutex.Unlock()
+
+	isMainPass := req.password != "" && req.password == db.MainPassword
+	entry, isGenPass := db.Passwords[req.password]
+	valid := isMainPass || (isGenPass && !isPasswordExpired(entry))
+
+	if valid && isGenPass && entry.IsDeactivated {
+		log.Printf("[WG] Отказ: пароль %s деактивирован, устройство %s", maskPassword(req.password), deviceLogRef(req.deviceID))
+		return nil, "DENIED:deactivated", "", false
+	}
+	if valid && isGenPass && entry.DeviceID != "" && entry.DeviceID != req.deviceID {
+		prevLen := len(entry.BindHistory)
+		appendBindHistory(entry, BindHistoryEntry{
+			DeviceID:   req.deviceID,
+			DeviceName: deviceDisplayNameFromInfo(req.deviceID, req.deviceInfo),
+			RemoteIP:   remoteIP,
+			Country:    req.deviceInfo.Country,
+			EventAt:    nowUnix,
+			Status:     "denied_mismatch",
+			Note:       "пароль уже привязан к другому устройству",
+		})
+		if err := saveDB(); err != nil {
+			entry.BindHistory = entry.BindHistory[:prevLen]
+		}
+		log.Printf("[WG] Отказ: пароль %s уже привязан; сохранённое устройство %s, запрос %s",
+			maskPassword(req.password), deviceLogRef(entry.DeviceID), deviceLogRef(req.deviceID))
+		return nil, "DENIED:device_mismatch", "", false
+	}
+	if !valid {
+		if isGenPass && isPasswordExpired(entry) {
+			log.Printf("[WG] Отказ: пароль %s истёк, устройство %s", maskPassword(req.password), deviceLogRef(req.deviceID))
+			return nil, "DENIED:expired", "", false
+		}
+		log.Printf("[WG] Отказ (неверный пароль), устройство %s", deviceLogRef(req.deviceID))
+		return nil, "DENIED:wrong_password", "", false
+	}
+
+	newlyBound := false
+	previousDeviceID := ""
+	previousHistoryLength := 0
+	previousAdminDeviceIDs := append([]string(nil), db.AdminProfile.DeviceIDs...)
+	if entry != nil {
+		previousDeviceID = entry.DeviceID
+		previousHistoryLength = len(entry.BindHistory)
+	}
+	if isGenPass && entry.DeviceID == "" {
+		entry.DeviceID = req.deviceID
+		newlyBound = true
+		log.Printf("[WG] Пароль %s привязан к устройству %s", maskPassword(req.password), deviceLogRef(req.deviceID))
+	}
+	if isMainPass {
+		rememberAdminDeviceID(&db.AdminProfile, req.deviceID)
+	}
+
+	dev, exists := db.Devices[req.deviceID]
+	var previousDevice ClientDevice
+	if exists && dev != nil {
+		previousDevice = *dev
+	}
+	if !exists {
+		dev = &ClientDevice{DeviceID: req.deviceID, IP: getNextIP()}
+		privB64, pubB64, keyErr := generateKeyPair()
+		if keyErr == nil && dev.IP != "" {
+			dev.PrivKey = privB64
+			dev.PubKey = pubB64
+			applyDeviceInfo(dev, req.deviceInfo, remoteIP, nowUnix)
+			db.Devices[req.deviceID] = dev
+			log.Printf("[WG] Новое устройство %s", deviceLogRef(req.deviceID))
+		} else {
+			dev = nil
+		}
+	} else {
+		applyDeviceInfo(dev, req.deviceInfo, remoteIP, nowUnix)
+	}
+	if dev == nil {
+		return nil, "NOCONF", "", false
+	}
+	if newlyBound {
+		appendBindHistory(entry, BindHistoryEntry{
+			DeviceID:   req.deviceID,
+			DeviceName: deviceDisplayName(dev),
+			DeviceIP:   dev.IP,
+			RemoteIP:   dev.RemoteIP,
+			Country:    dev.Country,
+			BoundAt:    nowUnix,
+			EventAt:    nowUnix,
+			Status:     "active",
+		})
+	}
+	if err := saveDB(); err != nil {
+		if exists {
+			*dev = previousDevice
+		} else {
+			delete(db.Devices, req.deviceID)
+		}
+		if entry != nil {
+			entry.DeviceID = previousDeviceID
+			entry.BindHistory = entry.BindHistory[:previousHistoryLength]
+		}
+		db.AdminProfile.DeviceIDs = previousAdminDeviceIDs
+		return nil, "DENIED:server_storage", "", false
+	}
+	snapshot := *dev
+	return &snapshot, "", buildClientConfig(keys.serverPublic, dev.PrivKey, dev.IP, req.clientPort), true
+}
+
+func authenticateInitialControl(ctx context.Context, clientConn net.PacketConn, remoteAddr net.Addr) ([]byte, accessIdentity, []byte, bool) {
+	wireBuf := make([]byte, 4096)
+	plainBuf := make([]byte, 4096)
+	_ = clientConn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	n, _, err := clientConn.ReadFrom(wireBuf)
+	_ = clientConn.SetReadDeadline(time.Time{})
+	if err != nil {
+		return nil, accessIdentity{}, nil, false
+	}
+
+	key, identity, m, err := serverWrapKeys.OpenControl(wireBuf[:n], plainBuf)
+	if err != nil {
+		failures := atomic.AddInt64(&handshakeFailures, 1)
+		if failures <= 5 || failures%100 == 0 {
+			log.Printf("[WRAP] Отказ: RTP AEAD auth failed from %s (%v)", remoteAddr, err)
+		}
+		return nil, accessIdentity{}, nil, false
+	}
+	return key, identity, append([]byte(nil), plainBuf[:m]...), true
+}
+
+func watchAccessExpiry(ctx context.Context, cancel context.CancelFunc, identity accessIdentity) {
+	if _, limited := accessIdentityExpiryUnix(identity); !limited {
+		return
+	}
+	go func() {
+		for {
+			expiresAt, stillLimited := accessIdentityExpiryUnix(identity)
+			if !stillLimited {
+				return
+			}
+			delay := max(time.Duration(0), time.Until(time.Unix(expiresAt, 0)))
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				if !timer.Stop() {
+					<-timer.C
+				}
+				return
+			case <-timer.C:
+			}
+			if !accessIdentityIsActive(identity) {
+				cancel()
+				return
+			}
+		}
+	}()
+}
+
+func handleConn(ctx context.Context, clientConn net.PacketConn, remoteAddr net.Addr, wgEndpoint string, wgDev wgDevice, keys *wgKeys) {
 	atomic.AddInt64(&totalConns, 1)
 
-	var connDevice *ClientDevice
-
-	dtlsConn, ok := clientConn.(*dtls.Conn)
-	if !ok {
-		return
-	}
-
-	hctx, hcancel := context.WithTimeout(ctx, 30*time.Second)
+	hctx, hcancel := context.WithTimeout(ctx, 20*time.Second)
 	releaseHandshake, acquired := acquireHandshake(hctx)
-	if !acquired {
-		hcancel()
-		return
-	}
-	if err := dtlsConn.HandshakeContext(hctx); err != nil {
-		releaseHandshake()
-		failures := atomic.AddInt64(&handshakeFailures, 1)
-		if failures <= 5 || failures%100 == 0 {
-			log.Printf("[DTLS] Рукопожатие от %s не завершено: %v", clientConn.RemoteAddr(), err)
-		}
-		hcancel()
-		return
-	}
-	releaseHandshake()
 	hcancel()
-
-	// The WRAP identity is selected while DTLS reads its first encrypted packet.
-	// It therefore becomes available only after a successful handshake.
-	identity, ok := wrappedIdentity(clientConn.RemoteAddr())
-	if !ok {
-		failures := atomic.AddInt64(&handshakeFailures, 1)
-		if failures <= 5 || failures%100 == 0 {
-			log.Printf("[WRAP] Не удалось связать соединение %s с доступом", clientConn.RemoteAddr())
-		}
+	if !acquired {
 		return
 	}
+
+	wrapKey, identity, initialReq, ok := authenticateInitialControl(ctx, clientConn, remoteAddr)
+	releaseHandshake()
+	if !ok {
+		return
+	}
+	defer proto.ZeroBytes(wrapKey)
+
+	sender := newServerSessionSender(clientConn, remoteAddr, wrapKey)
+
 	switch currentAccessIdentityState(identity) {
 	case accessIdentityExpired:
-		denyExpiredAccess(clientConn, identity)
+		denyExpiredAccess(sender, identity, string(initialReq))
 		return
 	case accessIdentityActive:
-		// Continue with the normal worker path.
 	default:
 		return
 	}
-	sendWorkerPolicy := func() {
-		if maxWorkers := configuredAccessWorkerLimit(); maxWorkers > 0 {
-			_ = clientConn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-			_, _ = clientConn.Write([]byte(fmt.Sprintf("POLICY:max_workers=%d", maxWorkers)))
-			_ = clientConn.SetWriteDeadline(time.Time{})
-		}
+
+	req, ok := parseGetConfRequest(string(initialReq))
+	if !ok {
+		return
 	}
+
+	connDevice, denial, configResponse, authorized := authorizeGetConf(req, identity, remoteIPFromAddr(remoteAddr), keys)
+	if !authorized {
+		if denial != "" {
+			_ = sender.sendControl([]byte(denial))
+		}
+		return
+	}
+
 	var runtimeLease *accessRuntime
 	var workerLease *accessWorkerLease
 	var releaseWorker func()
-	workerAdmitted := false
-
-	buf := make([]byte, 1600)
-	// GETCONF is sent immediately after the client handshake. Give it a short
-	// pre-admission window so a new authenticated transport generation can replace
-	// stale leases even when the old generation has filled the worker quota. Regular
-	// data workers still enter the normal quota before waiting for user traffic.
-	clientConn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
-	n, err := clientConn.Read(buf)
-	if err != nil {
-		if networkError, timedOut := err.(net.Error); timedOut && networkError.Timeout() {
-			runtimeLease, workerLease, releaseWorker, ok =
-				acquireAccessWorkerSession(identity, clientConn)
-			if !ok {
-				sendWorkerPolicy()
-				return
-			}
-			workerAdmitted = true
-			defer releaseWorker()
-			clientConn.SetReadDeadline(time.Now().Add(30 * time.Second))
-			n, err = clientConn.Read(buf)
-		}
+	if req.transportSession != "" {
+		runtimeLease, workerLease, releaseWorker, ok = acquireAccessWorkerForSession(
+			identity, clientConn, req.deviceID, req.transportSession, req.workerRef...,
+		)
+	} else {
+		runtimeLease, workerLease, releaseWorker, ok = acquireAccessWorkerSession(identity, clientConn)
 	}
-	if err != nil {
+	if !ok {
+		if maxWorkers := configuredAccessWorkerLimit(); maxWorkers > 0 {
+			_ = sender.sendControl([]byte(fmt.Sprintf("POLICY:max_workers=%d", maxWorkers)))
+		}
 		return
 	}
-	clientConn.SetReadDeadline(time.Time{})
+	defer releaseWorker()
 
-	firstPacket := buf[:n]
-	firstStr := string(firstPacket)
-
-	if strings.HasPrefix(firstStr, "GETCONF:") {
-		parts := strings.Split(strings.TrimSpace(strings.TrimPrefix(firstStr, "GETCONF:")), "|")
-		clientPort := "9000"
-		deviceID := "unknown"
-		password := ""
-		deviceInfo := deviceInfoPayload{}
-		transportSession := ""
-		var workerRef []proto.Worker
-		if len(parts) > 0 {
-			clientPort = parts[0]
-		}
-		if len(parts) > 1 {
-			deviceID = parts[1]
-		}
-		if len(parts) > 2 {
-			password = parts[2]
-		}
-		if len(parts) > 3 {
-			deviceInfo = parseDeviceInfoPayload(parts[3])
-		}
-		if len(parts) > 4 {
-			transportSession = strings.TrimSpace(parts[4])
-		}
-		if len(parts) > 5 {
-			ref, valid := proto.ParseWorker(parts[5])
-			if !valid || transportSession == "" {
-				return
-			}
-			workerRef = append(workerRef, ref)
-		}
-		if password != identity.password {
-			atomic.AddInt64(&handshakeFailures, 1)
-			_, _ = clientConn.Write([]byte("DENIED:wrong_password"))
-			return
-		}
-		remoteIP := remoteIPFromAddr(clientConn.RemoteAddr())
-		nowUnix := time.Now().Unix()
-		authorized := false
-		configResponse := ""
-
-		dbMutex.Lock()
-
-		// Проверяем пароль
-		isMainPass := password != "" && password == db.MainPassword
-		entry, isGenPass := db.Passwords[password]
-		valid := isMainPass || (isGenPass && !isPasswordExpired(entry))
-
-		if valid && isGenPass && entry.IsDeactivated {
-			clientConn.Write([]byte("DENIED:deactivated"))
-			log.Printf(
-				"[WG] Отказ: пароль %s деактивирован, устройство %s",
-				maskPassword(password),
-				deviceLogRef(deviceID),
-			)
-			dbMutex.Unlock()
-		} else if valid && isGenPass && entry.DeviceID != "" && entry.DeviceID != deviceID {
-			previousHistoryLength := len(entry.BindHistory)
-			appendBindHistory(entry, BindHistoryEntry{
-				DeviceID:   deviceID,
-				DeviceName: deviceDisplayNameFromInfo(deviceID, deviceInfo),
-				RemoteIP:   remoteIP,
-				Country:    deviceInfo.Country,
-				EventAt:    nowUnix,
-				Status:     "denied_mismatch",
-				Note:       "пароль уже привязан к другому устройству",
-			})
-			if err := saveDB(); err != nil {
-				entry.BindHistory = entry.BindHistory[:previousHistoryLength]
-			}
-			// Пароль уже привязан к другому устройству
-			clientConn.Write([]byte("DENIED:device_mismatch"))
-			log.Printf(
-				"[WG] Отказ: пароль %s уже привязан; сохранённое устройство %s, запрос %s",
-				maskPassword(password),
-				deviceLogRef(entry.DeviceID),
-				deviceLogRef(deviceID),
-			)
-			dbMutex.Unlock()
-		} else if valid {
-			newlyBound := false
-			previousDeviceID := ""
-			previousHistoryLength := 0
-			previousAdminDeviceIDs := append([]string(nil), db.AdminProfile.DeviceIDs...)
-			if entry != nil {
-				previousDeviceID = entry.DeviceID
-				previousHistoryLength = len(entry.BindHistory)
-			}
-
-			// Привязываем пароль к устройству при первом использовании
-			if isGenPass && entry.DeviceID == "" {
-				entry.DeviceID = deviceID
-				newlyBound = true
-				log.Printf(
-					"[WG] Пароль %s привязан к устройству %s",
-					maskPassword(password),
-					deviceLogRef(deviceID),
-				)
-			}
-			if isMainPass {
-				rememberAdminDeviceID(&db.AdminProfile, deviceID)
-			}
-
-			dev, exists := db.Devices[deviceID]
-			var previousDevice ClientDevice
-			if exists && dev != nil {
-				previousDevice = *dev
-			}
-			if !exists {
-				dev = &ClientDevice{DeviceID: deviceID, IP: getNextIP()}
-				privB64, pubB64, keyErr := generateKeyPair()
-				if keyErr == nil && dev.IP != "" {
-					dev.PrivKey = privB64
-					dev.PubKey = pubB64
-					applyDeviceInfo(dev, deviceInfo, remoteIP, nowUnix)
-					db.Devices[deviceID] = dev
-					log.Printf("[WG] Новое устройство %s", deviceLogRef(deviceID))
-				} else {
-					dev = nil
-				}
-			} else {
-				applyDeviceInfo(dev, deviceInfo, remoteIP, nowUnix)
-			}
-			if dev != nil {
-				if newlyBound {
-					appendBindHistory(entry, BindHistoryEntry{
-						DeviceID:   deviceID,
-						DeviceName: deviceDisplayName(dev),
-						DeviceIP:   dev.IP,
-						RemoteIP:   dev.RemoteIP,
-						Country:    dev.Country,
-						BoundAt:    nowUnix,
-						EventAt:    nowUnix,
-						Status:     "active",
-					})
-				}
-				if err := saveDB(); err != nil {
-					if exists {
-						*dev = previousDevice
-					} else {
-						delete(db.Devices, deviceID)
-					}
-					if entry != nil {
-						entry.DeviceID = previousDeviceID
-						entry.BindHistory = entry.BindHistory[:previousHistoryLength]
-					}
-					db.AdminProfile.DeviceIDs = previousAdminDeviceIDs
-					dev = nil
-					configResponse = "DENIED:server_storage"
-				}
-			}
-			if dev != nil {
-				authorized = true
-				snapshot := *dev
-				connDevice = &snapshot
-				configResponse = buildClientConfig(keys.serverPublic, dev.PrivKey, dev.IP, clientPort)
-			} else {
-				configResponse = "NOCONF"
-			}
-			dbMutex.Unlock()
-		} else {
-			if isGenPass && isPasswordExpired(entry) {
-				clientConn.Write([]byte("DENIED:expired"))
-				log.Printf(
-					"[WG] Отказ: пароль %s истёк, устройство %s",
-					maskPassword(password),
-					deviceLogRef(deviceID),
-				)
-			} else {
-				clientConn.Write([]byte("DENIED:wrong_password"))
-				log.Printf("[WG] Отказ (неверный пароль), устройство %s", deviceLogRef(deviceID))
-			}
-			dbMutex.Unlock()
-		}
-		if !authorized {
-			if configResponse != "" {
-				_, _ = clientConn.Write([]byte(configResponse))
-			}
-			return
-		}
-
-		if workerAdmitted && len(workerRef) != 0 {
-			// Re-enter the authenticated slot-aware admission path. The early
-			// compatibility lease has no relay attachment and releases once.
-			releaseWorker()
-			workerAdmitted = false
-		}
-		if workerAdmitted {
-			if transportSession != "" &&
-				!activateAccessSession(workerLease, deviceID, transportSession) {
-				return
-			}
-		} else if transportSession != "" {
-			runtimeLease, workerLease, releaseWorker, ok = acquireAccessWorkerForSession(
-				identity,
-				clientConn,
-				deviceID,
-				transportSession,
-				workerRef...,
-			)
-		} else {
-			runtimeLease, workerLease, releaseWorker, ok =
-				acquireAccessWorkerSession(identity, clientConn)
-		}
-		if !workerAdmitted && !ok {
-			sendWorkerPolicy()
-			return
-		}
-		if !workerAdmitted {
-			workerAdmitted = true
-			defer releaseWorker()
-		}
-		_, _ = clientConn.Write([]byte(configResponse))
-
-		clientConn.SetReadDeadline(time.Now().Add(5 * time.Minute))
-		n, err = clientConn.Read(buf)
-		if err != nil {
-			return
-		}
-		clientConn.SetReadDeadline(time.Time{})
-		firstPacket = buf[:n]
-		firstStr = string(firstPacket)
-	} else if !workerAdmitted {
-		runtimeLease, workerLease, releaseWorker, ok =
-			acquireAccessWorkerSession(identity, clientConn)
-		if !ok {
-			sendWorkerPolicy()
-			return
-		}
-		workerAdmitted = true
-		defer releaseWorker()
-	}
-
-	switch currentAccessIdentityState(identity) {
-	case accessIdentityExpired:
-		_, _ = clientConn.Write([]byte("DENIED:expired"))
-		return
-	case accessIdentityActive:
-		// Continue with the authenticated request.
-	default:
+	if err := sender.sendControl([]byte(configResponse)); err != nil {
 		return
 	}
 
 	atomic.AddInt32(&activeConns, 1)
 	defer atomic.AddInt32(&activeConns, -1)
 
-	if firstStr == "READY" {
-		if !accessIdentityIsActive(identity) {
-			return
-		}
-		clientConn.Write([]byte("READY_OK"))
-		clientConn.SetReadDeadline(time.Now().Add(10 * time.Minute))
-		n, err = clientConn.Read(buf)
-		if err != nil {
-			return
-		}
-		clientConn.SetReadDeadline(time.Time{})
-		firstPacket = buf[:n]
+	relay, relayAttachment, relayErr := acquireDeviceWGRelay(connDevice.DeviceID, wgEndpoint)
+	if relayErr != nil {
+		return
 	}
-
-	// WDTT_MUX1 is sent by current clients before their first WireGuard packet.
-	// Older clients retain the independent-socket path unchanged.
-	useMultipathRelay := firstStr == multipathRelayHello && connDevice != nil
-	var relay *deviceWGRelay
-	var relayAttachment *deviceWGAttachment
-	var wgConn net.Conn
-	if useMultipathRelay {
-		var relayErr error
-		relay, relayAttachment, relayErr = acquireDeviceWGRelay(connDevice.DeviceID, wgEndpoint)
-		if relayErr != nil {
-			return
-		}
-		defer relay.release(relayAttachment)
-		firstPacket = nil
-	} else {
-		wgConn, err = net.Dial("udp", wgEndpoint)
-		if err != nil {
-			return
-		}
-		defer wgConn.Close()
-
-		if uc, ok := wgConn.(*net.UDPConn); ok {
-			_ = uc.SetReadBuffer(2 * 1024 * 1024)
-			_ = uc.SetWriteBuffer(2 * 1024 * 1024)
-		}
-	}
+	defer relay.release(relayAttachment)
 
 	if !accessIdentityIsActive(identity) {
 		return
 	}
-	if relayAttachment != nil && workerLease != nil {
+	if workerLease != nil {
 		relayAttachment.lease.Store(workerLease)
 	}
-	if connDevice != nil {
-		upsertPeerInWG(wgDev, connDevice)
-	}
-
-	writeToWG := func(packet []byte) error {
-		if relay != nil {
-			return relay.writeFrom(relayAttachment, packet)
-		}
-		_, err := wgConn.Write(packet)
-		return err
-	}
-	if len(firstPacket) > 0 {
-		if err := runtimeLease.upload.wait(ctx, len(firstPacket)); err != nil {
-			return
-		}
-		if err := writeToWG(firstPacket); err != nil {
-			return
-		}
-		atomic.AddInt64(&totalBytesFromClient, int64(len(firstPacket)))
-		recordAccessTraffic(runtimeLease, 0, int64(len(firstPacket)))
-	}
+	upsertPeerInWG(wgDev, connDevice)
 
 	pctx, pcancel := context.WithCancel(ctx)
 	defer pcancel()
-	if relayAttachment != nil && relayAttachment.queue != nil {
+	if relayAttachment.queue != nil {
 		go relayAttachment.queue.run(pctx, "server_downlink", "standard")
 	}
-	var clientWriteMu sync.Mutex
-	writeClientPacket := func(packet []byte) error {
-		clientWriteMu.Lock()
-		defer clientWriteMu.Unlock()
-		clientConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		_, err := clientConn.Write(packet)
-		clientConn.SetWriteDeadline(time.Time{})
-		return err
-	}
-
-	if _, limited := accessIdentityExpiryUnix(identity); limited {
-		go func() {
-			for {
-				expiresAt, stillLimited := accessIdentityExpiryUnix(identity)
-				if !stillLimited {
-					return
-				}
-				delay := time.Until(time.Unix(expiresAt, 0))
-				if delay < 0 {
-					delay = 0
-				}
-				timer := time.NewTimer(delay)
-				select {
-				case <-pctx.Done():
-					if !timer.Stop() {
-						<-timer.C
-					}
-					return
-				case <-timer.C:
-				}
-				if !accessIdentityIsActive(identity) {
-					pcancel()
-					return
-				}
-				// The access was renewed before the old deadline. Read the new
-				// expiration value and arm the monitor again.
-			}
-		}()
-	}
-
-	context.AfterFunc(pctx, func() {
-		clientConn.SetDeadline(time.Now())
-		if wgConn != nil {
-			wgConn.SetDeadline(time.Now())
-		}
-	})
+	watchAccessExpiry(pctx, pcancel, identity)
+	context.AfterFunc(pctx, func() { _ = clientConn.SetDeadline(time.Now()) })
 
 	var proxyWg sync.WaitGroup
 	proxyWg.Add(2)
-
-	// Клиент → WG
-	go func() {
-		defer proxyWg.Done()
-		defer pcancel()
-		b := getBuf()
-		defer putBuf(b)
-		lastAccessCheck := time.Now()
-		for {
-			select {
-			case <-pctx.Done():
-				return
-			default:
-			}
-			clientConn.SetReadDeadline(time.Now().Add(dtlsClientIdleTimeout))
-			nn, err := clientConn.Read(*b)
-			if err != nil {
-				return
-			}
-			if relayAttachment != nil && relayAttachment.queue != nil {
-				relayAttachment.queue.received.Add(uint64(nn))
-			}
-			// Reply to DTLS keepalive packets so clients can detect silent UDP stalls.
-			if nn == 1 && (*b)[0] == dtlsKeepaliveByte {
-				if err := writeClientPacket([]byte{dtlsKeepaliveByte}); err != nil {
-					return
-				}
-				continue
-			}
-			if time.Since(lastAccessCheck) >= 5*time.Second {
-				if !accessIdentityIsActive(identity) {
-					return
-				}
-				lastAccessCheck = time.Now()
-			}
-			if err := runtimeLease.upload.wait(pctx, nn); err != nil {
-				return
-			}
-			if err := writeToWG((*b)[:nn]); err != nil {
-				return
-			}
-			atomic.AddInt64(&totalBytesFromClient, int64(nn))
-			recordAccessTraffic(runtimeLease, 0, int64(nn))
-		}
-	}()
-
-	// WG → Клиент
-	go func() {
-		defer proxyWg.Done()
-		defer pcancel()
-		b := getBuf()
-		defer putBuf(b)
-		lastAccessCheck := time.Now()
-		for {
-			select {
-			case <-pctx.Done():
-				return
-			default:
-			}
-			var packet []byte
-			if relayAttachment != nil {
-				var ok bool
-				packet, ok = relayAttachment.takeData(pctx)
-				if !ok {
-					return
-				}
-			} else {
-				wgConn.SetReadDeadline(time.Now().Add(30 * time.Minute))
-				nn, err := wgConn.Read(*b)
-				if err != nil {
-					if isNetTimeout(err) {
-						if pctx.Err() != nil {
-							return
-						}
-						continue
-					}
-					return
-				}
-				packet = append(packet, (*b)[:nn]...)
-			}
-			ok := func() bool {
-				nn := len(packet)
-				if time.Since(lastAccessCheck) >= 5*time.Second {
-					if !accessIdentityIsActive(identity) {
-						return false
-					}
-					lastAccessCheck = time.Now()
-				}
-				if err := runtimeLease.download.wait(pctx, nn); err != nil {
-					return false
-				}
-				writeStarted := time.Now()
-				err := writeClientPacket(packet)
-				if relayAttachment != nil && relayAttachment.queue != nil {
-					relayAttachment.queue.noteWrite(writeStarted, len(packet), err)
-				}
-				if err != nil {
-					return false
-				}
-				atomic.AddInt64(&totalBytesToClient, int64(nn))
-				recordAccessTraffic(runtimeLease, int64(nn), 0)
-				return true
-			}()
-			if !ok {
-				return
-			}
-		}
-	}()
-
+	go relayClientToWG(pctx, pcancel, &proxyWg, clientConn, sender, wrapKey, identity, runtimeLease, relay, relayAttachment, initialReq, configResponse)
+	go relayWGToClient(pctx, pcancel, &proxyWg, sender, identity, runtimeLease, relayAttachment)
 	proxyWg.Wait()
 }
 
-const (
-	wrapNonceLen = 12
-	wrapKeyLen   = 32
-)
+func relayClientToWG(
+	pctx context.Context,
+	pcancel context.CancelFunc,
+	proxyWg *sync.WaitGroup,
+	clientConn net.PacketConn,
+	sender *serverSessionSender,
+	wrapKey []byte,
+	identity accessIdentity,
+	runtimeLease *accessRuntime,
+	relay *deviceWGRelay,
+	relayAttachment *deviceWGAttachment,
+	initialReq []byte,
+	configResponse string,
+) {
+	defer proxyWg.Done()
+	defer pcancel()
+	wireBuf := getBuf()
+	plainBuf := getBuf()
+	defer putBuf(wireBuf)
+	defer putBuf(plainBuf)
 
-var aeadCache sync.Map
-
-func getAEAD(key []byte) (cipher.AEAD, error) {
-	if len(key) != wrapKeyLen {
-		return nil, fmt.Errorf("obfs: key must be %d bytes", wrapKeyLen)
-	}
-	keyStr := string(key)
-	if val, ok := aeadCache.Load(keyStr); ok {
-		return val.(cipher.AEAD), nil
-	}
-	aead, err := chacha20poly1305.New(key)
-	if err != nil {
-		return nil, err
-	}
-	aeadCache.Store(keyStr, aead)
-	return aead, nil
-}
-
-// ==================== RTP Обфускация ====================
-
-type ObfsConfig struct {
-	SSRC        uint32
-	PayloadType uint8
-	PaddingMax  int
-}
-
-type ObfsState struct {
-	mu      sync.Mutex
-	initSeq uint16
-	initTs  uint32
-	count   uint64
-}
-
-func NewObfsConfig() *ObfsConfig {
-	var buf [4]byte
-	rand.Read(buf[:])
-	return &ObfsConfig{
-		SSRC:        binary.BigEndian.Uint32(buf[:]),
-		PayloadType: 111,
-		PaddingMax:  24,
-	}
-}
-
-func NewObfsState() *ObfsState {
-	var buf [6]byte
-	rand.Read(buf[:])
-	return &ObfsState{
-		initSeq: binary.BigEndian.Uint16(buf[0:2]),
-		initTs:  binary.BigEndian.Uint32(buf[2:6]),
-		count:   0,
-	}
-}
-
-func obfsBuildNonce(ssrc uint32, seq uint16, ts uint32) [wrapNonceLen]byte {
-	var n [wrapNonceLen]byte
-	binary.BigEndian.PutUint32(n[0:4], ssrc)
-	binary.BigEndian.PutUint16(n[4:6], seq)
-	binary.BigEndian.PutUint32(n[8:12], ts)
-	return n
-}
-
-func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]byte, error) {
-	return obfsWrapPacketInto(nil, key, payload, cfg, state)
-}
-
-func obfsWrapPacketInto(dst, key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]byte, error) {
-	if len(key) != wrapKeyLen {
-		return nil, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
-	}
-	if len(payload) == 0 {
-		return nil, errors.New("obfs: empty payload")
-	}
-	state.mu.Lock()
-	c := state.count
-	state.count++
-	state.mu.Unlock()
-
-	seq := state.initSeq + uint16(c)
-	ts := state.initTs + uint32(c)*960 + uint32(c>>16)
-
-	nonce := obfsBuildNonce(cfg.SSRC, seq, ts)
-	padRand := 0
-	if cfg.PaddingMax > 0 {
-		var rndBuf [1]byte
-		rand.Read(rndBuf[:])
-		padRand = int(rndBuf[0]) % cfg.PaddingMax
-	}
-	padTotal := padRand + 1
-	outLen := 12 + len(payload) + chacha20poly1305.Overhead + padTotal
-	if cap(dst) < outLen {
-		dst = make([]byte, outLen)
-	}
-	out := dst[:outLen]
-
-	out[0] = 0x80 | 0x20
-	out[1] = cfg.PayloadType & 0x7F
-	binary.BigEndian.PutUint16(out[2:4], seq)
-	binary.BigEndian.PutUint32(out[4:8], ts)
-	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
-
-	aead, err := getAEAD(key)
-	if err != nil {
-		return nil, fmt.Errorf("obfs: cipher init: %w", err)
-	}
-	sealed := aead.Seal(out[12:12], nonce[:], payload, out[:12])
-	padStart := 12 + len(sealed)
-	if padRand > 0 {
-		rand.Read(out[padStart : padStart+padRand])
-	}
-	out[outLen-1] = byte(padTotal)
-	return out, nil
-}
-
-func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
-	if len(key) != wrapKeyLen {
-		return 0, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
-	}
-	if len(wire) < 13 {
-		return 0, errors.New("obfs: packet too short")
-	}
-	if (wire[0] >> 6) != 2 {
-		return 0, errors.New("obfs: not RTP v2")
-	}
-	seq := binary.BigEndian.Uint16(wire[2:4])
-	ts := binary.BigEndian.Uint32(wire[4:8])
-	ssrc := binary.BigEndian.Uint32(wire[8:12])
-
-	payloadEnd := len(wire)
-	if wire[0]&0x20 != 0 {
-		padLen := int(wire[len(wire)-1])
-		if padLen == 0 || padLen > payloadEnd-12 {
-			return 0, fmt.Errorf("obfs: invalid padding length %d", padLen)
+	lastAccessCheck := time.Now()
+	for {
+		if pctx.Err() != nil {
+			return
 		}
-		payloadEnd -= padLen
+		_ = clientConn.SetReadDeadline(time.Now().Add(clientIdleTimeout))
+		nn, _, err := clientConn.ReadFrom(*wireBuf)
+		if err != nil {
+			return
+		}
+		raw := (*wireBuf)[:nn]
+		if proto.IsControlPacket(raw) {
+			m, openErr := proto.OpenControl(wrapKey, raw, *plainBuf)
+			if openErr != nil {
+				continue
+			}
+			ctrl := (*plainBuf)[:m]
+			switch {
+			case len(ctrl) == 1 && ctrl[0] == proto.KeepaliveByte:
+				if err := sender.sendControl([]byte{proto.KeepaliveByte}); err != nil {
+					return
+				}
+			case bytes.Equal(ctrl, initialReq):
+				if err := sender.sendControl([]byte(configResponse)); err != nil {
+					return
+				}
+			case bytes.HasPrefix(ctrl, []byte("GETCONF:")):
+				return
+			}
+			continue
+		}
+
+		m, unmaskErr := proto.UnmaskData(wrapKey, raw, *plainBuf)
+		if unmaskErr != nil || !proto.IsWireGuardPacket((*plainBuf)[:m]) {
+			continue
+		}
+		if relayAttachment.queue != nil {
+			relayAttachment.queue.received.Add(uint64(m))
+		}
+		if time.Since(lastAccessCheck) >= 5*time.Second {
+			if !accessIdentityIsActive(identity) {
+				return
+			}
+			lastAccessCheck = time.Now()
+		}
+		if err := runtimeLease.upload.wait(pctx, m); err != nil {
+			return
+		}
+		if err := relay.writeFrom(relayAttachment, (*plainBuf)[:m]); err != nil {
+			return
+		}
+		atomic.AddInt64(&totalBytesFromClient, int64(m))
+		recordAccessTraffic(runtimeLease, 0, int64(m))
 	}
-	ciphertextLen := payloadEnd - 12
-	if ciphertextLen <= chacha20poly1305.Overhead {
-		return 0, errors.New("obfs: no payload")
-	}
-	if ciphertextLen-chacha20poly1305.Overhead > len(dst) {
-		return 0, errors.New("obfs: dst buffer too small")
-	}
-	nonce := obfsBuildNonce(ssrc, seq, ts)
-	aead, err := getAEAD(key)
-	if err != nil {
-		return 0, fmt.Errorf("obfs: cipher init: %w", err)
-	}
-	plain, err := aead.Open(dst[:0], nonce[:], wire[12:payloadEnd], wire[:12])
-	if err != nil {
-		return 0, fmt.Errorf("obfs: auth: %w", err)
-	}
-	return len(plain), nil
 }
 
-func obfsIsRTPPacket(wire []byte) bool {
-	if len(wire) < 13 {
-		return false
+func relayWGToClient(
+	pctx context.Context,
+	pcancel context.CancelFunc,
+	proxyWg *sync.WaitGroup,
+	sender *serverSessionSender,
+	identity accessIdentity,
+	runtimeLease *accessRuntime,
+	relayAttachment *deviceWGAttachment,
+) {
+	defer proxyWg.Done()
+	defer pcancel()
+	lastAccessCheck := time.Now()
+	for {
+		if pctx.Err() != nil {
+			return
+		}
+		packet, ok := relayAttachment.takeData(pctx)
+		if !ok {
+			return
+		}
+		nn := len(packet)
+		if time.Since(lastAccessCheck) >= 5*time.Second {
+			if !accessIdentityIsActive(identity) {
+				return
+			}
+			lastAccessCheck = time.Now()
+		}
+		if err := runtimeLease.download.wait(pctx, nn); err != nil {
+			return
+		}
+		writeStarted := time.Now()
+		err := sender.sendData(packet)
+		if relayAttachment.queue != nil {
+			relayAttachment.queue.noteWrite(writeStarted, nn, err)
+		}
+		if err != nil {
+			return
+		}
+		atomic.AddInt64(&totalBytesToClient, int64(nn))
+		recordAccessTraffic(runtimeLease, int64(nn), 0)
 	}
-	if (wire[0] >> 6) != 2 {
-		return false
-	}
-	pt := wire[1] & 0x7F
-	return pt == 111
 }
 
-func listenWrapped(addr *net.UDPAddr, keys *wrapKeyStore) (dtlsnet.PacketListener, error) {
+func listenWrapped(addr *net.UDPAddr, keys *wrapKeyStore) (*opportunisticUDPListener, error) {
 	if keys == nil || keys.Count() == 0 {
 		return nil, errors.New("wrap: no active keys")
 	}
 	listenConfig := opportunisticUDPListenConfig{
 		Backlog:         4096,
-		AcceptFilter:    obfsIsRTPPacket,
+		AcceptFilter:    proto.IsControlPacket,
 		ReadBufferSize:  16 * 1024 * 1024,
 		WriteBufferSize: 16 * 1024 * 1024,
 		ReadBatchSize:   opportunisticUDPDefaultReadBatchSize,
 		WriteBatchSize:  opportunisticUDPDefaultWriteBatchSize,
 		WriteQueueSize:  opportunisticUDPDefaultWriteQueueSize,
 	}
-	inner, err := listenOpportunisticUDP("udp", addr, listenConfig)
+	listener, err := listenOpportunisticUDP("udp", addr, listenConfig)
 	if err != nil {
 		return nil, fmt.Errorf("wrap: udp listen: %w", err)
 	}
@@ -2515,179 +2199,5 @@ func listenWrapped(addr *net.UDPAddr, keys *wrapKeyStore) (dtlsnet.PacketListene
 		listenConfig.WriteBatchSize,
 		listenConfig.WriteQueueSize,
 	)
-	return &wrapPacketListener{
-		inner: inner,
-		keys:  keys,
-	}, nil
+	return listener, nil
 }
-
-type wrapPacketListener struct {
-	inner dtlsnet.PacketListener
-	keys  *wrapKeyStore
-}
-
-func (l *wrapPacketListener) Accept() (net.PacketConn, net.Addr, error) {
-	pc, addr, err := l.inner.Accept()
-	if err != nil {
-		return pc, addr, err
-	}
-	return &wrapPacketConn{inner: pc, keys: l.keys}, addr, nil
-}
-
-func (l *wrapPacketListener) Close() error   { return l.inner.Close() }
-func (l *wrapPacketListener) Addr() net.Addr { return l.inner.Addr() }
-
-type wrapPacketConn struct {
-	inner      net.PacketConn
-	keys       *wrapKeyStore
-	key        []byte
-	identity   accessIdentity
-	sessionKey string
-	session    *wrappedSession
-	selected   int32
-	authLog    int32
-	obfsCfg    *ObfsConfig
-	obfsWrite  *ObfsState
-
-	stateMu    sync.Mutex
-	stateCond  *sync.Cond
-	activeOps  int
-	closing    bool
-	closeOnce  sync.Once
-	closeError error
-}
-
-var wrapWireBufferPool = sync.Pool{
-	New: func() interface{} {
-		buffer := make([]byte, 2048)
-		return &buffer
-	},
-}
-
-func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	// Extra space for RTP header (12) + AEAD tag (16) + padding.
-	buffer := wrapWireBufferPool.Get().(*[]byte)
-	if cap(*buffer) < len(p)+80 {
-		*buffer = make([]byte, len(p)+80)
-	}
-	buf := (*buffer)[:len(p)+80]
-	defer wrapWireBufferPool.Put(buffer)
-	n, addr, err := c.inner.ReadFrom(buf)
-	if err != nil {
-		return 0, addr, err
-	}
-	raw := buf[:n]
-
-	c.stateMu.Lock()
-	if c.closing {
-		c.stateMu.Unlock()
-		return 0, addr, net.ErrClosed
-	}
-	if atomic.LoadInt32(&c.selected) == 0 {
-		key, identity, m, uErr := c.keys.Unwrap(raw, p)
-		if uErr != nil {
-			c.stateMu.Unlock()
-			if atomic.CompareAndSwapInt32(&c.authLog, 0, 1) {
-				log.Printf("[WRAP] Отказ: RTP AEAD auth failed from %s (keys=%d)", addr.String(), c.keys.Count())
-			}
-			return 0, addr, uErr
-		}
-		c.key = key
-		c.identity = identity
-		c.sessionKey, c.session = registerWrappedSession(addr, identity)
-		c.obfsCfg = NewObfsConfig()
-		c.obfsWrite = NewObfsState()
-		atomic.StoreInt32(&c.selected, 1)
-		c.stateMu.Unlock()
-		if atomic.CompareAndSwapInt32(&c.authLog, 0, 1) {
-			log.Printf("[WRAP] OK: ключ выбран для %s (keys=%d)", addr.String(), c.keys.Count())
-		}
-		return m, addr, nil
-	}
-
-	key := c.key
-	c.activeOps++
-	c.stateMu.Unlock()
-	defer c.finishOperation()
-
-	m, uErr := obfsUnwrapPacket(key, raw, p)
-	if uErr != nil {
-		return 0, addr, fmt.Errorf("obfs unwrap: %w", uErr)
-	}
-	return m, addr, nil
-}
-
-func (c *wrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	c.stateMu.Lock()
-	if c.closing {
-		c.stateMu.Unlock()
-		return 0, net.ErrClosed
-	}
-	if atomic.LoadInt32(&c.selected) == 0 || len(c.key) != wrapKeyLen {
-		c.stateMu.Unlock()
-		return 0, errors.New("wrap: key not selected")
-	}
-	if c.obfsCfg == nil || c.obfsWrite == nil {
-		c.obfsCfg = NewObfsConfig()
-		c.obfsWrite = NewObfsState()
-	}
-	key := c.key
-	obfsCfg := *c.obfsCfg
-	obfsWrite := c.obfsWrite
-	c.activeOps++
-	c.stateMu.Unlock()
-	defer c.finishOperation()
-
-	buffer := wrapWireBufferPool.Get().(*[]byte)
-	defer wrapWireBufferPool.Put(buffer)
-	wrapped, wErr := obfsWrapPacketInto((*buffer)[:0], key, p, &obfsCfg, obfsWrite)
-	if wErr != nil {
-		return 0, fmt.Errorf("obfs wrap: %w", wErr)
-	}
-	if _, err := c.inner.WriteTo(wrapped, addr); err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-func (c *wrapPacketConn) finishOperation() {
-	c.stateMu.Lock()
-	c.activeOps--
-	if c.activeOps == 0 && c.stateCond != nil {
-		c.stateCond.Broadcast()
-	}
-	c.stateMu.Unlock()
-}
-
-func (c *wrapPacketConn) Close() error {
-	c.closeOnce.Do(func() {
-		c.stateMu.Lock()
-		c.closing = true
-		if c.stateCond == nil {
-			c.stateCond = sync.NewCond(&c.stateMu)
-		}
-		sessionKey := c.sessionKey
-		session := c.session
-		c.stateMu.Unlock()
-
-		unregisterWrappedSession(sessionKey, session)
-		closeError := c.inner.Close()
-
-		c.stateMu.Lock()
-		for c.activeOps > 0 {
-			c.stateCond.Wait()
-		}
-		zeroBytes(c.key)
-		c.key = nil
-		c.closeError = closeError
-		c.stateMu.Unlock()
-	})
-
-	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-	return c.closeError
-}
-func (c *wrapPacketConn) LocalAddr() net.Addr                { return c.inner.LocalAddr() }
-func (c *wrapPacketConn) SetDeadline(t time.Time) error      { return c.inner.SetDeadline(t) }
-func (c *wrapPacketConn) SetReadDeadline(t time.Time) error  { return c.inner.SetReadDeadline(t) }
-func (c *wrapPacketConn) SetWriteDeadline(t time.Time) error { return c.inner.SetWriteDeadline(t) }

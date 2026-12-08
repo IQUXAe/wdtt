@@ -304,23 +304,9 @@ func TestWrapHandshakeRetryUsesShortDedicatedWindow(t *testing.T) {
 	}
 }
 
-func TestWrapHandshakeTimeoutAllowsFourFlightsBeforeFastRetry(t *testing.T) {
-	if got := dtlsHandshakeTimeout(true); got != 8*time.Second {
-		t.Fatalf("WRAP handshake timeout = %v, want 8s", got)
-	}
-	if got := dtlsHandshakeTimeout(false); got != 20*time.Second {
-		t.Fatalf("regular handshake timeout = %v, want 20s", got)
-	}
-}
-
 func TestTurnCandidateRotationIsLimitedToPostAllocateHandshakeFailures(t *testing.T) {
-	for _, err := range []error{
-		errors.New("WRAP_AUTH_TIMEOUT: отдельный DTLS-канал не ответил вовремя"),
-		errors.New("DTLS хендшейк до VPS example.test:56000 не прошёл: timeout"),
-	} {
-		if !shouldRotateTurnCandidateAfterSessionError(err) {
-			t.Fatalf("expected TURN candidate rotation for %q", err)
-		}
+	if !shouldRotateTurnCandidateAfterSessionError(errors.New("WRAP_AUTH_TIMEOUT: сервер не ответил на GETCONF")) {
+		t.Fatal("expected TURN candidate rotation for WRAP_AUTH_TIMEOUT")
 	}
 
 	for _, err := range []error{

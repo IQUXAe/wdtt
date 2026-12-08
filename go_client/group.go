@@ -219,9 +219,7 @@ func shouldRotateTurnCandidateAfterSessionError(err error) bool {
 	if err == nil {
 		return false
 	}
-	message := strings.ToUpper(err.Error())
-	return strings.Contains(message, "WRAP_AUTH_TIMEOUT") ||
-		strings.Contains(message, "DTLS ХЕНДШЕЙК")
+	return strings.Contains(strings.ToUpper(err.Error()), "WRAP_AUTH_TIMEOUT")
 }
 
 type workerPolicyRetryGate struct {

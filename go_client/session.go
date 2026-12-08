@@ -16,9 +16,6 @@ import (
 
 	"wdtt.local/proto"
 
-	"github.com/cbeuw/connutil"
-	"github.com/pion/dtls/v3"
-	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
 	"github.com/pion/logging"
 	"github.com/pion/turn/v5"
 )
@@ -30,14 +27,10 @@ const (
 	unansweredUserTrafficTimeout = 45 * time.Second
 	readBufSize                  = 1600
 	socketBufSize                = 625 * 1024
-	keepaliveByte                = 0xFF // DTLS-level keepalive marker
-	multipathRelayHello          = "WDTT_MUX1"
 	keepaliveInterval            = 15 * time.Second
 	workerWakeProbeRetryInterval = 3 * time.Second
 	workerWakeProbeTimeout       = 12 * time.Second
 	healthMonitorSuspendGap      = 30 * time.Second
-	defaultHandshakeTimeout      = 20 * time.Second
-	wrapHandshakeTimeout         = 8 * time.Second
 )
 
 func runWorkerWakeProbeLoop(
@@ -174,17 +167,7 @@ func runWorkerWakeProbeLoop(
 	}
 }
 
-// Handshake semaphore: limit to 3 concurrent DTLS handshakes
-var handshakeSem = make(chan struct{}, 3)
-
 var errWorkerWakeReauthentication = errors.New("worker wake reauthentication")
-
-func dtlsHandshakeTimeout(useWrap bool) time.Duration {
-	if useWrap {
-		return wrapHandshakeTimeout
-	}
-	return defaultHandshakeTimeout
-}
 
 // NullLoggerFactory подавляет логи pion
 type NullLoggerFactory struct{}
@@ -542,7 +525,9 @@ func RunSession(
 	onTURNAllocated func(),
 ) (delivered bool, sessionErr error) {
 	configDelivered := false
-	useWrap := len(tp.WrapKey) == wrapKeyLen
+	if len(tp.WrapKey) != proto.WrapKeyLen {
+		return false, fmt.Errorf("FATAL_AUTH: отсутствует WRAP-ключ")
+	}
 
 	if len(creds.TurnURLs) == 0 {
 		return false, fmt.Errorf("нет TURN URL в учетных данных")
@@ -693,9 +678,6 @@ func RunSession(
 	} else {
 		log.Printf("[СЕССИЯ #%d] Relay: %s через TURN %s", sessionID, relay.LocalAddr(), selectedEndpoint.label())
 	}
-	// Pipe для DTLS ↔ TURN relay
-	pipeA, pipeB := connutil.AsyncPacketPipe()
-
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	defer sessCancel()
 
@@ -716,163 +698,32 @@ func RunSession(
 		}
 	}()
 
-	// Relay ↔ Pipe proxy (with RTP obfuscation)
-	var relayWg sync.WaitGroup
-	relayWg.Add(2)
-
-	// Initialize obfs config per session
-	var obfsCfg *ObfsConfig
-	var obfsWriteState *ObfsState
-	if useWrap {
-		obfsCfg = NewObfsConfig()
-		obfsWriteState = NewObfsState()
-	}
-
 	stopRelay := context.AfterFunc(sessCtx, func() {
 		_ = relay.SetDeadline(time.Now())
-		_ = pipeA.SetDeadline(time.Now())
 	})
 	defer stopRelay()
-
-	// relay → pipeA (UNWRAP: strip RTP header + decrypt)
-	go func() {
-		defer relayWg.Done()
-		defer sessCancel()
-		// Max incoming: RTP header (12) + AEAD tag (16) + padding.
-		readBufLen := readBufSize + 80
-		buf := make([]byte, readBufLen)
-		plain := make([]byte, readBufSize)
-		for {
-			n, _, readErr := relay.ReadFrom(buf)
-			if readErr != nil {
-				return
-			}
-			payload := buf[:n]
-			if useWrap {
-				if !obfsIsRTPPacket(payload) {
-					log.Printf("[СЕССИЯ #%d] OBFS unwrap: unexpected packet (n=%d)", sessionID, n)
-					continue
-				}
-				m, wrapErr := obfsUnwrapPacket(tp.WrapKey, payload, plain)
-				if wrapErr != nil {
-					log.Printf("[СЕССИЯ #%d] OBFS unwrap: %v (n=%d)", sessionID, wrapErr, n)
-					continue
-				}
-				payload = plain[:m]
-			}
-			if _, writeErr := pipeA.WriteTo(payload, peer); writeErr != nil {
-				return
-			}
-		}
-	}()
-
-	// pipeA → relay (WRAP: add RTP header + encrypt)
-	go func() {
-		defer relayWg.Done()
-		defer sessCancel()
-		b := make([]byte, readBufSize)
-		var reusableWrap []byte
-		for {
-			n, _, readErr := pipeA.ReadFrom(b)
-			if readErr != nil {
-				return
-			}
-			out := b[:n]
-			if useWrap {
-				if obfsCfg != nil && obfsWriteState != nil {
-					wrapped, wrapErr := obfsWrapPacketInto(reusableWrap, tp.WrapKey, out, obfsCfg, obfsWriteState)
-					if wrapErr != nil {
-						log.Printf("[СЕССИЯ #%d] OBFS wrap: %v", sessionID, wrapErr)
-						return
-					}
-					out = wrapped
-				}
-			}
-			if _, writeErr := relay.WriteTo(out, peer); writeErr != nil {
-				return
-			}
-		}
-	}()
-
-	// Handshake, admission and experiment negotiation can all return early.
-	// Close both directions before joining so a failed path cannot leave a
-	// blocked pipe writer or TURN reader alive until process shutdown.
 	defer func() {
 		sessCancel()
 		_ = relay.Close()
-		_ = pipeA.Close()
-		_ = pipeB.Close()
-		relayWg.Wait()
 		sessionWg.Wait()
 	}()
 
-	// DTLS с поддержкой Connection ID (без SNI)
-	cert, err := selfsign.GenerateSelfSigned()
-	if err != nil {
-		return false, fmt.Errorf("генерация сертификата: %w", err)
-	}
-
-	// Acquire handshake semaphore
-	if autoLease != nil {
-		autoLease.setStage("dtls")
-	}
-	select {
-	case handshakeSem <- struct{}{}:
-	case <-sessCtx.Done():
-		return false, sessCtx.Err()
-	}
-
-	dtlsCfg := &dtls.Config{
-		Certificates:          []tls.Certificate{cert},
-		InsecureSkipVerify:    true,
-		ExtendedMasterSecret:  dtls.RequireExtendedMasterSecret,
-		CipherSuites:          []dtls.CipherSuiteID{dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
-		ConnectionIDGenerator: dtls.OnlySendCIDGenerator(),
-		// No ServerName (SNI) — less detectable by DPI
-	}
-
-	dtlsConn, err := dtls.Client(pipeB, peer, dtlsCfg)
-	if err != nil {
-		<-handshakeSem
-		return false, fmt.Errorf("DTLS клиент: %w", err)
-	}
-	defer dtlsConn.Close()
-
-	hctx, hcancel := context.WithTimeout(sessCtx, dtlsHandshakeTimeout(useWrap))
-	log.Printf("[ВОРКЕР #%d] [DTLS] Рукопожатие (Handshake)...", sessionID)
-	err = dtlsConn.HandshakeContext(hctx)
-	hcancel()
-	<-handshakeSem // RELEASE SEMAPHORE IMMEDIATELY AFTER HANDSHAKE
-
-	if err != nil {
-		if useWrap {
-			errStr := strings.ToLower(err.Error())
-			if strings.Contains(errStr, "deadline") || strings.Contains(errStr, "timeout") {
-				return false, fmt.Errorf("WRAP_AUTH_TIMEOUT: отдельный DTLS-канал не ответил вовремя")
-			}
-		}
-		return false, fmt.Errorf("DTLS хендшейк до VPS %s не прошёл: %w", peer.String(), err)
-	}
-	log.Printf("[ВОРКЕР #%d] [DTLS] Соединение установлено ✓", sessionID)
-
-	// Отмена должна прерывать и стартовый GETCONF. Раньше deadline
-	// устанавливался только после получения конфига, поэтому остановка во время
-	// подключения могла ждать принудительного завершения процесса на Android.
-	stopDTLS := context.AfterFunc(sessCtx, func() {
-		_ = dtlsConn.SetDeadline(time.Now())
-	})
-	defer stopDTLS()
+	obfsCfg := proto.NewObfsConfig()
+	obfsWrite := proto.NewObfsState()
 
 	trafficStatusSupported := false
 	var configResponseGeneration uint64
-	// Запрос конфига
 	{ // Every worker must authenticate its device before joining the relay.
 		if autoLease != nil {
 			autoLease.setStage("registration")
 		}
 		conf, confErr := RequestConfig(
 			sessCtx,
-			dtlsConn,
+			relay,
+			peer,
+			tp.WrapKey,
+			obfsCfg,
+			obfsWrite,
 			localPort,
 			deviceID,
 			password,
@@ -885,7 +736,7 @@ func RunSession(
 				return false, confErr
 			}
 			errStr := confErr.Error()
-			if strings.Contains(errStr, "FATAL_AUTH") {
+			if strings.Contains(errStr, "FATAL_AUTH") || strings.Contains(errStr, "WRAP_AUTH_TIMEOUT") {
 				return false, confErr
 			}
 			return false, fmt.Errorf("регистрация нового подключения: %w", confErr)
@@ -895,12 +746,6 @@ func RunSession(
 		}
 		configResponseGeneration = d.wakeGeneration.Load()
 		trafficStatusSupported = supportsTrafficStatus(conf)
-		if autoLease != nil {
-			autoLease.setStage("protocol")
-		}
-		if _, err := dtlsConn.Write([]byte(multipathRelayHello)); err != nil {
-			return false, err
-		}
 		if autoLease != nil {
 			if !startupTimer.Stop() || ctx.Err() != nil {
 				return false, context.DeadlineExceeded
@@ -965,9 +810,36 @@ func RunSession(
 	var lastServerRxAt atomic.Int64
 	lastServerRxAt.Store(time.Now().UnixNano())
 	policyLimitCh := make(chan int, 1)
-	var dtlsWriteMu sync.Mutex
 
-	// Proxy DTLS ↔ Dispatcher
+	var relayWriteMu sync.Mutex
+	wireWriteBuf := make([]byte, 0, readBufSize+proto.MaxWireOverhead)
+	writeControl := func(payload []byte, timeout time.Duration) error {
+		relayWriteMu.Lock()
+		defer relayWriteMu.Unlock()
+		wire, err := proto.SealControl(wireWriteBuf[:0], tp.WrapKey, payload, obfsCfg, obfsWrite)
+		if err != nil {
+			return err
+		}
+		wireWriteBuf = wire[:0]
+		_ = relay.SetWriteDeadline(time.Now().Add(timeout))
+		_, err = relay.WriteTo(wire, peer)
+		_ = relay.SetWriteDeadline(time.Time{})
+		return err
+	}
+	writeData := func(wgPacket []byte, timeout time.Duration) error {
+		relayWriteMu.Lock()
+		defer relayWriteMu.Unlock()
+		wire, err := proto.MaskData(wireWriteBuf[:0], tp.WrapKey, wgPacket, obfsCfg, obfsWrite)
+		if err != nil {
+			return err
+		}
+		wireWriteBuf = wire[:0]
+		_ = relay.SetWriteDeadline(time.Now().Add(timeout))
+		_, err = relay.WriteTo(wire, peer)
+		_ = relay.SetWriteDeadline(time.Time{})
+		return err
+	}
+
 	var proxyWg sync.WaitGroup
 	proxyWg.Add(5) // writer + reader + keepalive + wake probe + health monitor
 	if trafficStatusSupported {
@@ -978,11 +850,7 @@ func RunSession(
 			defer ticker.Stop()
 			for {
 				if request := d.trafficStatus.request(time.Now()); request != "" {
-					dtlsWriteMu.Lock()
-					_ = dtlsConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-					_, err := dtlsConn.Write([]byte(request))
-					dtlsWriteMu.Unlock()
-					if err != nil {
+					if err := writeControl([]byte(request), 5*time.Second); err != nil {
 						sessCancel()
 						return
 					}
@@ -996,21 +864,14 @@ func RunSession(
 		}()
 	}
 
-	writeKeepalive := func(now time.Time) bool {
-		ping := []byte{keepaliveByte}
-		dtlsWriteMu.Lock()
-		defer dtlsWriteMu.Unlock()
-		_ = dtlsConn.SetWriteDeadline(now.Add(5 * time.Second))
-		_, err := dtlsConn.Write(ping)
-		return err == nil
+	writeKeepalive := func(_ time.Time) bool {
+		return writeControl([]byte{proto.KeepaliveByte}, 5*time.Second) == nil
 	}
 
-	// DTLS Keepalive: prevents TURN allocation timeout and DTLS idle disconnect
+	// Keepalive: prevents TURN allocation timeout and server idle disconnect
 	go func() {
 		defer proxyWg.Done()
 		defer sessCancel()
-		// Проверяем каждый новый канал сразу, чтобы Android получил раннее
-		// подтверждение, что новый процесс действительно видит сервер.
 		if !writeKeepalive(time.Now()) {
 			return
 		}
@@ -1028,10 +889,7 @@ func RunSession(
 		}
 	}()
 
-	// A phone may keep a stale UDP/DTLS socket looking active throughout Doze.
-	// Probe each existing worker independently on wake. Healthy workers stay in
-	// place; only a worker that misses several quick pings is re-created by its
-	// WorkerGroup with the already cached TURN credentials.
+	// Probe each existing worker independently on wake.
 	go func() {
 		defer proxyWg.Done()
 		runWorkerWakeProbeLoop(
@@ -1066,24 +924,18 @@ func RunSession(
 			case <-t.C:
 				now := time.Now()
 				if now.Sub(lastHealthCheckAt) > healthMonitorSuspendGap {
-					// DEVICE_SLEEP/WAKE может быть доставлен с задержкой отдельными
-					// производителями Android. Большой разрыв самого Go-таймера —
-					// дополнительный признак приостановки процесса в Doze.
 					schedulerResumeGraceUntil = now.Add(deviceWakeHealthGrace)
 				}
 				lastHealthCheckAt = now
 				if d.shouldSuppressTransportHealth(now) || now.Before(schedulerResumeGraceUntil) {
 					continue
 				}
-				lastRxUnix := lastServerRxAt.Load()
-				lastRx := time.Unix(0, lastRxUnix)
-
+				lastRx := time.Unix(0, lastServerRxAt.Load())
 				if slot.KeepaliveReplySeen.Load() && now.Sub(lastRx) > keepalivePongTimeout {
 					log.Printf("[ВОРКЕР #%d] [HEALTH] сервер не отвечает на keepalive %.0f сек, перезапуск воркера", sessionID, now.Sub(lastRx).Seconds())
 					sessCancel()
 					return
 				}
-
 				if stalledFor, stalled := d.claimStalledUserTraffic(now, unansweredUserTrafficTimeout); stalled {
 					log.Printf("[ВОРКЕР #%d] [HEALTH] отправлен пользовательский трафик, но ответа сервера нет %.0f сек, перезапуск воркера", sessionID, stalledFor.Seconds())
 					sessCancel()
@@ -1093,7 +945,7 @@ func RunSession(
 		}
 	}()
 
-	// Writer: dispatcher → DTLS
+	// Writer: dispatcher → RTP obfs → TURN relay
 	go func() {
 		defer proxyWg.Done()
 		defer sessCancel()
@@ -1117,10 +969,7 @@ func RunSession(
 				continue
 			}
 			writeStarted := time.Now()
-			dtlsWriteMu.Lock()
-			_ = dtlsConn.SetWriteDeadline(time.Now().Add(sessionReadTimeout))
-			_, writeErr := dtlsConn.Write(pkt)
-			dtlsWriteMu.Unlock()
+			writeErr := writeData(pkt, sessionReadTimeout)
 			if slot.queue != nil {
 				slot.queue.noteWrite(writeStarted, len(pkt), writeErr)
 			}
@@ -1135,7 +984,7 @@ func RunSession(
 		}
 	}()
 
-	// Reader: DTLS → dispatcher
+	// Reader: TURN relay → RTP obfs → dispatcher
 	go func() {
 		defer proxyWg.Done()
 		defer sessCancel()
@@ -1148,17 +997,14 @@ func RunSession(
 			firstPong := slot.KeepaliveReplySeen.CompareAndSwap(false, true)
 			if firstPong || generation > reportedWakeGeneration {
 				reportedWakeGeneration = generation
-				// Android использует этот сигнал как доказательство свежего
-				// двустороннего пути, в том числе после каждого пробуждения.
 				log.Printf("[HEALTH] сервер ответил на keepalive")
 			}
 		}
+		wireBuf := make([]byte, readBufSize+proto.MaxWireOverhead)
 		for {
-			pkt := getPktBuf(2048)
-			_ = dtlsConn.SetReadDeadline(time.Now().Add(sessionReadTimeout))
-			n, readErr := dtlsConn.Read(pkt)
+			_ = relay.SetReadDeadline(time.Now().Add(sessionReadTimeout))
+			n, _, readErr := relay.ReadFrom(wireBuf)
 			if readErr != nil {
-				putPktBuf(pkt)
 				if sessCtx.Err() != nil {
 					return
 				}
@@ -1168,50 +1014,60 @@ func RunSession(
 				log.Printf("[ВОРКЕР #%d] Ошибка Reader: %v", sessionID, readErr)
 				return
 			}
-
-			lastServerRxAt.Store(time.Now().UnixNano())
-			if trafficStatusSupported && d.handleTrafficStatus(pkt[:n]) {
-				putPktBuf(pkt)
+			raw := wireBuf[:n]
+			if !proto.IsRTPPacket(raw) {
 				continue
 			}
-			if slot.queue != nil {
-				slot.queue.received.Add(uint64(n))
-			}
-
-			if _, policyErr := parseConfigResponse(string(pkt[:n])); policyErr != nil {
-				if maxWorkers, limited := workerPolicyLimit(policyErr); limited {
-					select {
-					case policyLimitCh <- maxWorkers:
-					default:
-					}
+			pkt := getPktBuf(2048)
+			if proto.IsControlPacket(raw) {
+				m, openErr := proto.OpenControl(tp.WrapKey, raw, pkt)
+				if openErr != nil {
 					putPktBuf(pkt)
-					return
+					continue
 				}
-			}
-
-			// Skip keepalive pong from server
-			if n == 1 && pkt[0] == keepaliveByte {
-				noteKeepalivePong()
+				lastServerRxAt.Store(time.Now().UnixNano())
+				if trafficStatusSupported && d.handleTrafficStatus(pkt[:m]) {
+					putPktBuf(pkt)
+					continue
+				}
+				if _, policyErr := parseConfigResponse(string(pkt[:m])); policyErr != nil {
+					if maxWorkers, limited := workerPolicyLimit(policyErr); limited {
+						select {
+						case policyLimitCh <- maxWorkers:
+						default:
+						}
+						putPktBuf(pkt)
+						return
+					}
+				}
+				if m == 1 && pkt[0] == proto.KeepaliveByte {
+					noteKeepalivePong()
+				}
 				putPktBuf(pkt)
 				continue
 			}
-			if n >= 4 && pkt[0] >= 1 && pkt[0] <= 4 && pkt[1] == 0 && pkt[2] == 0 && pkt[3] == 0 {
-				generation := d.wakeGeneration.Load()
-				if generation > 0 {
-					d.acknowledgeWorkerWake(slot, generation)
-					if generation > reportedWakeGeneration {
-						reportedWakeGeneration = generation
-						log.Printf("[HEALTH] сервер ответил пакетом WireGuard")
-					}
+
+			m, unmaskErr := proto.UnmaskData(tp.WrapKey, raw, pkt)
+			if unmaskErr != nil || !proto.IsWireGuardPacket(pkt[:m]) {
+				putPktBuf(pkt)
+				continue
+			}
+			lastServerRxAt.Store(time.Now().UnixNano())
+			if slot.queue != nil {
+				slot.queue.received.Add(uint64(m))
+			}
+			if generation := d.wakeGeneration.Load(); generation > 0 {
+				d.acknowledgeWorkerWake(slot, generation)
+				if generation > reportedWakeGeneration {
+					reportedWakeGeneration = generation
+					log.Printf("[HEALTH] сервер ответил пакетом WireGuard")
 				}
 			}
-			if d.isUserPacket(pkt[:n]) {
-				if d.noteUserTrafficResponse() {
-					log.Printf("[HEALTH] пользовательский трафик снова получает ответы")
-				}
+			if d.isUserPacket(pkt[:m]) && d.noteUserTrafficResponse() {
+				log.Printf("[HEALTH] пользовательский трафик снова получает ответы")
 			}
 
-			pkt = pkt[:n]
+			pkt = pkt[:m]
 			select {
 			case d.ReturnCh <- pkt:
 			case <-sessCtx.Done():
@@ -1223,10 +1079,7 @@ func RunSession(
 
 	proxyWg.Wait()
 	sessCancel()
-	relayWg.Wait()
 	sessionWg.Wait()
-	_ = pipeA.Close()
-	_ = pipeB.Close()
 	log.Printf("[СЕССИЯ #%d] Завершена", sessionID)
 	select {
 	case maxWorkers := <-policyLimitCh:

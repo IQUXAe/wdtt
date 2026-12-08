@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -22,6 +21,11 @@ const (
 	defaultClientMbps          = 0.0
 )
 
+type deadlineSetter interface {
+	SetDeadline(time.Time) error
+	Close() error
+}
+
 type accessIdentity struct {
 	id       string
 	password string
@@ -30,44 +34,6 @@ type accessIdentity struct {
 
 func (i accessIdentity) valid() bool {
 	return i.id != "" && i.password != ""
-}
-
-type wrappedSession struct {
-	identity accessIdentity
-}
-
-var wrappedSessions sync.Map
-
-func registerWrappedSession(addr net.Addr, identity accessIdentity) (string, *wrappedSession) {
-	if addr == nil || !identity.valid() {
-		return "", nil
-	}
-	key := addr.String()
-	session := &wrappedSession{identity: identity}
-	wrappedSessions.Store(key, session)
-	return key, session
-}
-
-func unregisterWrappedSession(key string, session *wrappedSession) {
-	if key == "" || session == nil {
-		return
-	}
-	wrappedSessions.CompareAndDelete(key, session)
-}
-
-func wrappedIdentity(addr net.Addr) (accessIdentity, bool) {
-	if addr == nil {
-		return accessIdentity{}, false
-	}
-	value, ok := wrappedSessions.Load(addr.String())
-	if !ok {
-		return accessIdentity{}, false
-	}
-	session, ok := value.(*wrappedSession)
-	if !ok || session == nil || !session.identity.valid() {
-		return accessIdentity{}, false
-	}
-	return session.identity, true
 }
 
 type tokenBucket struct {
@@ -183,7 +149,7 @@ type accessWorkerLease struct {
 	worker     proto.Worker
 	retired    atomic.Bool
 	runtime    *accessRuntime
-	connection net.Conn
+	connection deadlineSetter
 	session    string
 }
 
@@ -257,7 +223,7 @@ func acquireAccessWorker(identity accessIdentity) (*accessRuntime, func(), bool)
 
 func acquireAccessWorkerSession(
 	identity accessIdentity,
-	connection net.Conn,
+	connection deadlineSetter,
 ) (*accessRuntime, *accessWorkerLease, func(), bool) {
 	if !identity.valid() {
 		return nil, nil, func() {}, false
@@ -315,7 +281,7 @@ func acquireAccessWorkerSession(
 // prevent the control connection from registering the replacement.
 func acquireAccessWorkerForSession(
 	identity accessIdentity,
-	connection net.Conn,
+	connection deadlineSetter,
 	deviceID, session string,
 	workerRef ...proto.Worker,
 ) (*accessRuntime, *accessWorkerLease, func(), bool) {
@@ -325,7 +291,7 @@ func acquireAccessWorkerForSession(
 		return nil, nil, func() {}, false
 	}
 
-	staleConnections := make([]net.Conn, 0)
+	staleConnections := make([]deadlineSetter, 0)
 	var ref proto.Worker
 	if len(workerRef) > 0 {
 		ref = workerRef[0]
@@ -447,7 +413,7 @@ func activateAccessSession(lease *accessWorkerLease, deviceID, session string) b
 	}
 
 	item := lease.runtime
-	staleConnections := make([]net.Conn, 0)
+	staleConnections := make([]deadlineSetter, 0)
 	accessRuntimes.mu.Lock()
 	if _, exists := item.workers[lease]; !exists {
 		accessRuntimes.mu.Unlock()
