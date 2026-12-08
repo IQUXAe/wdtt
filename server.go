@@ -23,7 +23,7 @@ const (
 	wgServerCIDR          = wgServerAddr + "/24"
 	defaultInternalWGPort = 56001
 	clientIdleTimeout     = 90 * time.Second
-	multipathRelayChunk   = 16
+	multipathRelayChunk   = 64
 )
 
 func main() {

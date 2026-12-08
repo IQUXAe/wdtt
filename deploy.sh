@@ -4,6 +4,7 @@ set -euo pipefail
 BIN_PATH="/usr/local/bin/wdtt-server"
 CONFIG_PATH="/etc/wdtt/config.json"
 SERVICE_PATH="/etc/systemd/system/wdtt.service"
+SYSCTL_PATH="/etc/sysctl.d/99-wdtt.conf"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
@@ -113,6 +114,20 @@ WantedBy=multi-user.target
 EOF
 }
 
+tune_udp_buffers() {
+  if [[ -d /etc/sysctl.d ]]; then
+    cat >"${SYSCTL_PATH}" <<'EOF'
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
+net.core.rmem_default=1048576
+net.core.wmem_default=1048576
+EOF
+    if command -v sysctl >/dev/null 2>&1; then
+      sysctl -p "${SYSCTL_PATH}" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
 cmd_install() {
   local host="" port="56000" wg_port="56001" wg_backend="auto"
   local manage_input="false" peer="default" dns="1.1.1.1" mtu="1280" src_bin=""
@@ -161,6 +176,7 @@ cmd_install() {
     echo "Existing config kept at ${CONFIG_PATH}"
   fi
 
+  tune_udp_buffers
   write_service
   systemctl daemon-reload
   systemctl enable --now wdtt
@@ -246,6 +262,7 @@ cmd_update() {
   require_root
   require_systemd
   install_binary "${src_bin}"
+  tune_udp_buffers
   systemctl restart wdtt
   systemctl is-active wdtt
 }
@@ -270,7 +287,11 @@ cmd_uninstall() {
   fi
   if [[ "${purge}" == "true" ]]; then
     rm -rf /etc/wdtt
-    echo "Removed wdtt-server, service unit, and /etc/wdtt"
+    rm -f "${SYSCTL_PATH}"
+    if command -v sysctl >/dev/null 2>&1; then
+      sysctl --system >/dev/null 2>&1 || true
+    fi
+    echo "Removed wdtt-server, service unit, sysctl tuning, and /etc/wdtt"
   else
     echo "Removed wdtt-server and service unit (kept /etc/wdtt)"
   fi

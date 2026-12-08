@@ -97,3 +97,40 @@ func TestDeviceWGRelayRetiresOlderSlotAttemptAndRejectsStale(t *testing.T) {
 		t.Fatal("retired attachment was allowed to write")
 	}
 }
+
+func TestDeviceWGRelaySpillsOverWhenPrimaryAttachmentQueueIsFull(t *testing.T) {
+	listener, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	const sessionID = "test-spillover-01234"
+	relay, first, err := acquireDeviceWGRelay(sessionID, listener.LocalAddr().String(), proto.Worker{Slot: 1, Attempt: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.release(first)
+	_, second, err := acquireDeviceWGRelay(sessionID, listener.LocalAddr().String(), proto.Worker{Slot: 2, Attempt: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.release(second)
+
+	// Fill first attachment's downstream channel completely so primary offer fails.
+	for len(first.downstream) < cap(first.downstream) {
+		first.downstream <- make([]byte, 64)
+	}
+
+	relay.dispatchPacket([]byte("spilled-packet"))
+
+	select {
+	case got := <-second.downstream:
+		if string(got) != "spilled-packet" {
+			t.Fatalf("unexpected spilled packet %q", got)
+		}
+		putDownlinkBuf(got)
+	case <-time.After(time.Second):
+		t.Fatal("packet was dropped instead of spilling over to second attachment")
+	}
+}

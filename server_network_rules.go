@@ -10,40 +10,38 @@ import (
 
 func networkRules(external string, ports [2]int) [][]string {
 	comment := []string{"-m", "comment", "--comment", serverFirewallComment}
-	rules := [][]string{
-		append(append([]string{"-s", serverNATSubnet(), "-o", external}, comment...), "-j", "MASQUERADE"),
-		append(append([]string{"-i", wgIfaceName}, comment...), "-j", "ACCEPT"),
-		append(append([]string{"-o", wgIfaceName}, comment...), "-j", "ACCEPT"),
-	}
+	rules := make([][]string, 7)
+	rules[0] = append(append([]string{"-s", serverNATSubnet(), "-o", external}, comment...), "-j", "MASQUERADE")
+	rules[1] = append(append([]string{"-i", wgIfaceName}, comment...), "-j", "ACCEPT")
+	rules[2] = append(append([]string{"-o", wgIfaceName}, comment...), "-j", "ACCEPT")
 	if ports != [2]int{} {
-		for _, port := range ports {
-			rules = append(rules, append(append([]string{"-p", "udp", "--dport", strconv.Itoa(port)}, comment...), "-j", "ACCEPT"))
+		for i, port := range ports {
+			rules[3+i] = append(append([]string{"-p", "udp", "--dport", strconv.Itoa(port)}, comment...), "-j", "ACCEPT")
 		}
-		for _, direction := range []string{"-s", "-d"} {
-			rule := []string{direction, serverNATSubnet(), "-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST", "SYN"}
-			rules = append(rules, append(append(rule, comment...), "-j", "TCPMSS", "--clamp-mss-to-pmtu"))
-		}
+	}
+	for i, direction := range []string{"-s", "-d"} {
+		rule := []string{direction, serverNATSubnet(), "-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST", "SYN"}
+		rules[5+i] = append(append(rule, comment...), "-j", "TCPMSS", "--clamp-mss-to-pmtu")
 	}
 	return rules
 }
 
 func networkNFTExpressions(external string, ports [2]int) [][]map[string]any {
-	rules := [][]map[string]any{
-		{nftSourceMatch(), nftInterfaceMatch("oifname", external), {"masquerade": nil}},
-		{nftInterfaceMatch("iifname", wgIfaceName), {"accept": nil}},
-		{nftInterfaceMatch("oifname", wgIfaceName), {"accept": nil}},
-	}
+	rules := make([][]map[string]any, 7)
+	rules[0] = []map[string]any{nftSourceMatch(), nftInterfaceMatch("oifname", external), {"masquerade": nil}}
+	rules[1] = []map[string]any{nftInterfaceMatch("iifname", wgIfaceName), {"accept": nil}}
+	rules[2] = []map[string]any{nftInterfaceMatch("oifname", wgIfaceName), {"accept": nil}}
 	if ports != [2]int{} {
-		for _, port := range ports {
-			rules = append(rules, []map[string]any{{"match": map[string]any{"op": "==", "left": map[string]any{"payload": map[string]any{"protocol": "udp", "field": "dport"}}, "right": float64(port)}}, {"accept": nil}})
+		for i, port := range ports {
+			rules[3+i] = []map[string]any{{"match": map[string]any{"op": "==", "left": map[string]any{"payload": map[string]any{"protocol": "udp", "field": "dport"}}, "right": float64(port)}}, {"accept": nil}}
 		}
-		for _, field := range []string{"saddr", "daddr"} {
-			source := nftSourceMatch()
-			source["match"].(map[string]any)["left"] = map[string]any{"payload": map[string]any{"protocol": "ip", "field": field}}
-			rules = append(rules, []map[string]any{source,
-				{"match": map[string]any{"op": "in", "left": map[string]any{"payload": map[string]any{"protocol": "tcp", "field": "flags"}}, "right": "syn"}},
-				{"mangle": map[string]any{"key": map[string]any{"tcp option": map[string]any{"name": "maxseg", "field": "size"}}, "value": map[string]any{"rt": map[string]any{"key": "mtu"}}}}})
-		}
+	}
+	for i, field := range []string{"saddr", "daddr"} {
+		source := nftSourceMatch()
+		source["match"].(map[string]any)["left"] = map[string]any{"payload": map[string]any{"protocol": "ip", "field": field}}
+		rules[5+i] = []map[string]any{source,
+			{"match": map[string]any{"op": "in", "left": map[string]any{"payload": map[string]any{"protocol": "tcp", "field": "flags"}}, "right": "syn"}},
+			{"mangle": map[string]any{"key": map[string]any{"tcp option": map[string]any{"name": "maxseg", "field": "size"}}, "value": map[string]any{"rt": map[string]any{"key": "mtu"}}}}}
 	}
 	return rules
 }
@@ -158,9 +156,9 @@ func (system serverNetwork) setupServerInput(backend string, ports [2]int) error
 }
 
 // Keep Android's scoped MSS adjustment without leaving untracked firewall rules.
-func (system serverNetwork) setupServerMSS(backend string, ports [2]int) error {
+func (system serverNetwork) setupServerMSS(backend string) error {
 	if backend == "iptables" {
-		for _, rule := range networkRules("unused", ports)[5:] {
+		for _, rule := range networkRules("unused", [2]int{})[5:] {
 			output, err := system.run("", "iptables", "-w", "5", "-t", "mangle", "-S", "FORWARD")
 			if err != nil {
 				return err
@@ -196,7 +194,7 @@ func (system serverNetwork) setupServerMSS(backend string, ports [2]int) error {
 	if !chain {
 		batch.WriteString("add chain inet wdtt mss { type filter hook forward priority -150; policy accept; }\n")
 	}
-	for i, expression := range networkNFTExpressions("unused", ports)[5:] {
+	for i, expression := range networkNFTExpressions("unused", [2]int{})[5:] {
 		found := false
 		for _, object := range objects {
 			if r := object.Rule; r != nil && r.Family == "inet" && r.Table == "wdtt" && r.Chain == "mss" && (r.Comment == "" || r.Comment == serverFirewallComment) && sameNetworkExpression(r.Expr, expression) {

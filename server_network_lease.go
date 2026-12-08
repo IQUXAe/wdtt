@@ -292,6 +292,9 @@ func (system serverNetwork) checkpointNetwork(config, external, backend string) 
 	}
 	if backend == "iptables" {
 		for i, rule := range networkRules(external, state.InputPorts) {
+			if rule == nil {
+				continue
+			}
 			if i >= 5 && state.SkipMSS {
 				state.Existing[i] = true
 				continue
@@ -317,7 +320,7 @@ func (system serverNetwork) checkpointNetwork(config, external, backend string) 
 		if err != nil {
 			return err
 		}
-		state.CreatedNFT = [6]bool{true, true, true, true, state.InputPorts != [2]int{}, state.InputPorts != [2]int{}}
+		state.CreatedNFT = [6]bool{true, true, true, true, state.InputPorts != [2]int{}, true}
 		for _, object := range objects {
 			if t := object.Table; t != nil && t.Name == "wdtt" {
 				if t.Family == "ip" {
@@ -343,6 +346,9 @@ func (system serverNetwork) checkpointNetwork(config, external, backend string) 
 			}
 		}
 		for i, expression := range networkNFTExpressions(external, state.InputPorts) {
+			if expression == nil {
+				continue
+			}
 			family, chain := networkNFTLocation(i)
 			for _, object := range objects {
 				if r := object.Rule; r != nil && r.Family == family && r.Chain == chain && r.Table == "wdtt" && (r.Comment == "" || r.Comment == serverFirewallComment) && sameNetworkExpression(r.Expr, expression) {
@@ -379,7 +385,7 @@ func (system serverNetwork) cleanupNetworkLease(config string, state *serverNetw
 	}
 	if state.Backend == "iptables" {
 		for i, rule := range networkRules(state.External, state.InputPorts) {
-			if state.Existing[i] {
+			if rule == nil || state.Existing[i] {
 				continue
 			}
 			table, chain := networkRuleLocation(i)
@@ -402,7 +408,7 @@ func (system serverNetwork) cleanupNetworkLease(config string, state *serverNetw
 		}
 		var batch strings.Builder
 		for i, expression := range networkNFTExpressions(state.External, state.InputPorts) {
-			if state.Existing[i] {
+			if expression == nil || state.Existing[i] {
 				continue
 			}
 			for _, object := range objects {

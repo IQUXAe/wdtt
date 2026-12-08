@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"net"
 	"sync"
 	"testing"
@@ -111,26 +110,6 @@ func waitForUDPWriterQueue(t *testing.T, writer *opportunisticUDPWriter, want in
 	}
 }
 
-func enqueueBlockedUDPWrites(
-	t *testing.T,
-	writer *opportunisticUDPWriter,
-	count int,
-) []<-chan testUDPWriteOutcome {
-	t.Helper()
-	outcomes := make([]<-chan testUDPWriteOutcome, 0, count)
-	for i := 0; i < count; i++ {
-		outcome := make(chan testUDPWriteOutcome, 1)
-		payload := []byte{byte(i + 1)}
-		go func() {
-			n, err := writer.WriteTo(payload, &net.UDPAddr{Port: 20000 + int(payload[0])})
-			outcome <- testUDPWriteOutcome{n: n, err: err}
-		}()
-		waitForUDPWriterQueue(t, writer, i+1)
-		outcomes = append(outcomes, outcome)
-	}
-	return outcomes
-}
-
 func receiveUDPWriteOutcome(t *testing.T, outcome <-chan testUDPWriteOutcome) testUDPWriteOutcome {
 	t.Helper()
 	select {
@@ -139,6 +118,17 @@ func receiveUDPWriteOutcome(t *testing.T, outcome <-chan testUDPWriteOutcome) te
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for UDP write result")
 		return testUDPWriteOutcome{}
+	}
+}
+
+func waitForStatsCondition(t *testing.T, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !check() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for UDP writer stats")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -156,9 +146,9 @@ func TestOpportunisticUDPWriterSendsSinglePacketImmediately(t *testing.T) {
 	if n != len(payload) {
 		t.Fatalf("WriteTo n = %d, want %d", n, len(payload))
 	}
-	if got := direct.callCount(); got != 1 {
-		t.Fatalf("direct writes = %d, want 1", got)
-	}
+	waitForStatsCondition(t, func() bool {
+		return direct.callCount() == 1
+	})
 	if calls := batch.snapshotCalls(); len(calls) != 0 {
 		t.Fatalf("batch writes = %d, want 0", len(calls))
 	}
@@ -177,36 +167,37 @@ func TestOpportunisticUDPWriterBatchesConcurrentFollowersInOrder(t *testing.T) {
 	writer := newOpportunisticUDPWriter(direct, batch, 8, 16)
 	defer writer.Close()
 
-	first := make(chan testUDPWriteOutcome, 1)
-	go func() {
-		n, err := writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
-		first <- testUDPWriteOutcome{n: n, err: err}
-	}()
+	n, err := writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
+	if err != nil || n != len("leader") {
+		t.Fatalf("leader WriteTo = (%d, %v)", n, err)
+	}
 	select {
 	case <-direct.entered:
 	case <-time.After(2 * time.Second):
 		t.Fatal("leader did not enter direct write")
 	}
 
-	followers := enqueueBlockedUDPWrites(t, writer, 6)
-	close(direct.release)
-
-	if result := receiveUDPWriteOutcome(t, first); result.err != nil || result.n != len("leader") {
-		t.Fatalf("leader result = %+v", result)
-	}
-	for i, outcome := range followers {
-		result := receiveUDPWriteOutcome(t, outcome)
-		if result.err != nil || result.n != 1 {
-			t.Fatalf("follower %d result = %+v", i, result)
+	const followerCount = 6
+	for i := 0; i < followerCount; i++ {
+		payload := []byte{byte(i + 1)}
+		n, err := writer.WriteTo(payload, &net.UDPAddr{Port: 20000 + int(payload[0])})
+		if err != nil || n != 1 {
+			t.Fatalf("follower %d WriteTo = (%d, %v)", i, n, err)
 		}
 	}
+	waitForUDPWriterQueue(t, writer, followerCount)
+	close(direct.release)
+
+	waitForStatsCondition(t, func() bool {
+		return writer.stats.snapshot().BatchMessages == followerCount
+	})
 
 	calls := batch.snapshotCalls()
 	if len(calls) != 1 {
 		t.Fatalf("batch calls = %d, want 1", len(calls))
 	}
-	if len(calls[0]) != len(followers) {
-		t.Fatalf("batch size = %d, want %d", len(calls[0]), len(followers))
+	if len(calls[0]) != followerCount {
+		t.Fatalf("batch size = %d, want %d", len(calls[0]), followerCount)
 	}
 	for i := range calls[0] {
 		want := []byte{byte(i + 1)}
@@ -216,8 +207,8 @@ func TestOpportunisticUDPWriterBatchesConcurrentFollowersInOrder(t *testing.T) {
 	}
 	stats := writer.stats.snapshot()
 	if stats.SingleWrites != 1 || stats.BatchCalls != 1 ||
-		stats.BatchMessages != uint64(len(followers)) ||
-		stats.QueueHighWater < uint64(len(followers)) {
+		stats.BatchMessages != followerCount ||
+		stats.QueueHighWater < followerCount {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
 }
@@ -234,27 +225,17 @@ func TestOpportunisticUDPWriterReportsPartialBatchError(t *testing.T) {
 	writer := newOpportunisticUDPWriter(direct, batch, 8, 16)
 	defer writer.Close()
 
-	first := make(chan testUDPWriteOutcome, 1)
-	go func() {
-		n, err := writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
-		first <- testUDPWriteOutcome{n: n, err: err}
-	}()
+	_, _ = writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
 	<-direct.entered
-	followers := enqueueBlockedUDPWrites(t, writer, 3)
+	for i := 0; i < 3; i++ {
+		_, _ = writer.WriteTo([]byte{byte(i + 1)}, &net.UDPAddr{Port: 20001 + i})
+	}
+	waitForUDPWriterQueue(t, writer, 3)
 	close(direct.release)
 
-	if result := receiveUDPWriteOutcome(t, first); result.err != nil {
-		t.Fatalf("leader result = %+v", result)
-	}
-	if result := receiveUDPWriteOutcome(t, followers[0]); result.err != nil || result.n != 1 {
-		t.Fatalf("sent follower result = %+v", result)
-	}
-	for i := 1; i < len(followers); i++ {
-		result := receiveUDPWriteOutcome(t, followers[i])
-		if !errors.Is(result.err, writeErr) || result.n != 0 {
-			t.Fatalf("unsent follower %d result = %+v", i, result)
-		}
-	}
+	waitForStatsCondition(t, func() bool {
+		return writer.stats.snapshot().WriteErrors == 2
+	})
 	stats := writer.stats.snapshot()
 	if stats.PartialBatchWrites != 1 || stats.BatchMessages != 1 || stats.WriteErrors != 2 {
 		t.Fatalf("unexpected stats: %+v", stats)
@@ -272,22 +253,17 @@ func TestOpportunisticUDPWriterRejectsNoProgressBatch(t *testing.T) {
 	writer := newOpportunisticUDPWriter(direct, batch, 8, 16)
 	defer writer.Close()
 
-	first := make(chan testUDPWriteOutcome, 1)
-	go func() {
-		n, err := writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
-		first <- testUDPWriteOutcome{n: n, err: err}
-	}()
+	_, _ = writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
 	<-direct.entered
-	followers := enqueueBlockedUDPWrites(t, writer, 2)
-	close(direct.release)
-	_ = receiveUDPWriteOutcome(t, first)
-
-	for i, outcome := range followers {
-		result := receiveUDPWriteOutcome(t, outcome)
-		if !errors.Is(result.err, io.ErrNoProgress) || result.n != 0 {
-			t.Fatalf("follower %d result = %+v", i, result)
-		}
+	for i := 0; i < 2; i++ {
+		_, _ = writer.WriteTo([]byte{byte(i + 1)}, &net.UDPAddr{Port: 20001 + i})
 	}
+	waitForUDPWriterQueue(t, writer, 2)
+	close(direct.release)
+
+	waitForStatsCondition(t, func() bool {
+		return writer.stats.snapshot().WriteErrors == 2
+	})
 	stats := writer.stats.snapshot()
 	if stats.PartialBatchWrites != 1 || stats.WriteErrors != 2 {
 		t.Fatalf("unexpected stats: %+v", stats)
@@ -308,22 +284,17 @@ func TestOpportunisticUDPWriterContinuesAfterPartialBatchWithoutError(t *testing
 	writer := newOpportunisticUDPWriter(direct, batch, 8, 16)
 	defer writer.Close()
 
-	first := make(chan testUDPWriteOutcome, 1)
-	go func() {
-		n, err := writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
-		first <- testUDPWriteOutcome{n: n, err: err}
-	}()
+	_, _ = writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
 	<-direct.entered
-	followers := enqueueBlockedUDPWrites(t, writer, 3)
-	close(direct.release)
-	_ = receiveUDPWriteOutcome(t, first)
-
-	for i, outcome := range followers {
-		result := receiveUDPWriteOutcome(t, outcome)
-		if result.err != nil || result.n != 1 {
-			t.Fatalf("follower %d result = %+v", i, result)
-		}
+	for i := 0; i < 3; i++ {
+		_, _ = writer.WriteTo([]byte{byte(i + 1)}, &net.UDPAddr{Port: 20001 + i})
 	}
+	waitForUDPWriterQueue(t, writer, 3)
+	close(direct.release)
+
+	waitForStatsCondition(t, func() bool {
+		return writer.stats.snapshot().BatchMessages == 3
+	})
 	stats := writer.stats.snapshot()
 	if stats.BatchCalls != 2 || stats.BatchMessages != 3 ||
 		stats.PartialBatchWrites != 1 || stats.WriteErrors != 0 {
@@ -337,9 +308,12 @@ func TestOpportunisticUDPWriterReportsShortDirectWrite(t *testing.T) {
 	defer writer.Close()
 
 	n, err := writer.WriteTo([]byte("short"), &net.UDPAddr{Port: 12345})
-	if n != 2 || !errors.Is(err, io.ErrShortWrite) {
-		t.Fatalf("WriteTo = (%d, %v), want (2, io.ErrShortWrite)", n, err)
+	if err != nil || n != len("short") {
+		t.Fatalf("WriteTo = (%d, %v), want (%d, nil)", n, err, len("short"))
 	}
+	waitForStatsCondition(t, func() bool {
+		return writer.stats.snapshot().WriteErrors == 1
+	})
 	stats := writer.stats.snapshot()
 	if stats.SingleWrites != 1 || stats.WriteErrors != 1 {
 		t.Fatalf("unexpected stats: %+v", stats)
@@ -354,13 +328,10 @@ func TestOpportunisticUDPWriterAppliesBackpressureAtQueueLimit(t *testing.T) {
 	writer := newOpportunisticUDPWriter(direct, &testUDPBatchWriter{}, 2, 2)
 	defer writer.Close()
 
-	first := make(chan testUDPWriteOutcome, 1)
-	go func() {
-		n, err := writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
-		first <- testUDPWriteOutcome{n: n, err: err}
-	}()
+	_, _ = writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
 	<-direct.entered
-	followers := enqueueBlockedUDPWrites(t, writer, 2)
+	_, _ = writer.WriteTo([]byte{1}, &net.UDPAddr{Port: 20001})
+	_, _ = writer.WriteTo([]byte{2}, &net.UDPAddr{Port: 20002})
 
 	blocked := make(chan testUDPWriteOutcome, 1)
 	go func() {
@@ -374,17 +345,12 @@ func TestOpportunisticUDPWriterAppliesBackpressureAtQueueLimit(t *testing.T) {
 	}
 
 	close(direct.release)
-	if result := receiveUDPWriteOutcome(t, first); result.err != nil {
-		t.Fatalf("leader result = %+v", result)
-	}
-	for i, outcome := range followers {
-		if result := receiveUDPWriteOutcome(t, outcome); result.err != nil {
-			t.Fatalf("follower %d result = %+v", i, result)
-		}
-	}
 	if result := receiveUDPWriteOutcome(t, blocked); result.err != nil {
 		t.Fatalf("blocked result = %+v", result)
 	}
+	waitForStatsCondition(t, func() bool {
+		return writer.stats.snapshot().BatchMessages >= 2
+	})
 	if stats := writer.stats.snapshot(); stats.QueueHighWater != 2 {
 		t.Fatalf("queue high-water = %d, want 2", stats.QueueHighWater)
 	}
@@ -396,15 +362,13 @@ func TestOpportunisticUDPWriterCancelsQueuedConnectionWrite(t *testing.T) {
 		release: make(chan struct{}),
 	}
 	batch := &testUDPBatchWriter{}
-	writer := newOpportunisticUDPWriter(direct, batch, 8, 16)
+	writer := newOpportunisticUDPWriter(direct, batch, 2, 2)
 	defer writer.Close()
 
-	first := make(chan testUDPWriteOutcome, 1)
-	go func() {
-		n, err := writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
-		first <- testUDPWriteOutcome{n: n, err: err}
-	}()
+	_, _ = writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
 	<-direct.entered
+	_, _ = writer.WriteTo([]byte{1}, &net.UDPAddr{Port: 20001})
+	_, _ = writer.WriteTo([]byte{2}, &net.UDPAddr{Port: 20002})
 
 	connectionClosed := make(chan struct{})
 	canceled := make(chan testUDPWriteOutcome, 1)
@@ -417,7 +381,7 @@ func TestOpportunisticUDPWriterCancelsQueuedConnectionWrite(t *testing.T) {
 		)
 		canceled <- testUDPWriteOutcome{n: n, err: err}
 	}()
-	waitForUDPWriterQueue(t, writer, 1)
+	time.Sleep(15 * time.Millisecond)
 	close(connectionClosed)
 
 	result := receiveUDPWriteOutcome(t, canceled)
@@ -425,12 +389,9 @@ func TestOpportunisticUDPWriterCancelsQueuedConnectionWrite(t *testing.T) {
 		t.Fatalf("canceled write result = %+v, want net.ErrClosed", result)
 	}
 	close(direct.release)
-	if result = receiveUDPWriteOutcome(t, first); result.err != nil {
-		t.Fatalf("leader result = %+v", result)
-	}
-	if calls := batch.snapshotCalls(); len(calls) != 0 {
-		t.Fatalf("canceled request reached WriteBatch: %v", calls)
-	}
+	waitForStatsCondition(t, func() bool {
+		return writer.stats.snapshot().BatchMessages == 2
+	})
 }
 
 func TestOpportunisticUDPWriterHonorsDeadlineWhileQueueFull(t *testing.T) {
@@ -441,13 +402,10 @@ func TestOpportunisticUDPWriterHonorsDeadlineWhileQueueFull(t *testing.T) {
 	writer := newOpportunisticUDPWriter(direct, &testUDPBatchWriter{}, 2, 2)
 	defer writer.Close()
 
-	first := make(chan testUDPWriteOutcome, 1)
-	go func() {
-		n, err := writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
-		first <- testUDPWriteOutcome{n: n, err: err}
-	}()
+	_, _ = writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
 	<-direct.entered
-	followers := enqueueBlockedUDPWrites(t, writer, 2)
+	_, _ = writer.WriteTo([]byte{1}, &net.UDPAddr{Port: 20001})
+	_, _ = writer.WriteTo([]byte{2}, &net.UDPAddr{Port: 20002})
 
 	deadline := make(chan struct{})
 	expired := make(chan testUDPWriteOutcome, 1)
@@ -471,14 +429,9 @@ func TestOpportunisticUDPWriterHonorsDeadlineWhileQueueFull(t *testing.T) {
 	}
 
 	close(direct.release)
-	if result = receiveUDPWriteOutcome(t, first); result.err != nil {
-		t.Fatalf("leader result = %+v", result)
-	}
-	for i, outcome := range followers {
-		if result = receiveUDPWriteOutcome(t, outcome); result.err != nil {
-			t.Fatalf("follower %d result = %+v", i, result)
-		}
-	}
+	waitForStatsCondition(t, func() bool {
+		return writer.stats.snapshot().BatchMessages == 2
+	})
 }
 
 func TestOpportunisticUDPWriterCloseFailsQueuedFollowers(t *testing.T) {
@@ -486,43 +439,32 @@ func TestOpportunisticUDPWriterCloseFailsQueuedFollowers(t *testing.T) {
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}
-	writer := newOpportunisticUDPWriter(direct, &testUDPBatchWriter{}, 8, 16)
+	writer := newOpportunisticUDPWriter(direct, &testUDPBatchWriter{}, 2, 2)
 
-	first := make(chan testUDPWriteOutcome, 1)
-	go func() {
-		n, err := writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
-		first <- testUDPWriteOutcome{n: n, err: err}
-	}()
+	_, _ = writer.WriteTo([]byte("leader"), &net.UDPAddr{Port: 10000})
 	<-direct.entered
-	followers := enqueueBlockedUDPWrites(t, writer, 3)
+	_, _ = writer.WriteTo([]byte{1}, &net.UDPAddr{Port: 20001})
+	_, _ = writer.WriteTo([]byte{2}, &net.UDPAddr{Port: 20002})
+
+	blocked := make(chan testUDPWriteOutcome, 1)
+	go func() {
+		n, err := writer.WriteTo([]byte("blocked"), &net.UDPAddr{Port: 20003})
+		blocked <- testUDPWriteOutcome{n: n, err: err}
+	}()
+	time.Sleep(15 * time.Millisecond)
 
 	closed := make(chan struct{})
 	go func() {
 		writer.Close()
 		close(closed)
 	}()
-	closeDeadline := time.Now().Add(2 * time.Second)
-	for {
-		writer.queueMu.Lock()
-		isClosed := writer.closed
-		writer.queueMu.Unlock()
-		if isClosed {
-			break
-		}
-		if time.Now().After(closeDeadline) {
-			t.Fatal("writer Close did not begin")
-		}
-		time.Sleep(time.Millisecond)
+
+	result := receiveUDPWriteOutcome(t, blocked)
+	if !errors.Is(result.err, net.ErrClosed) {
+		t.Fatalf("blocked write after Close error = %v, want net.ErrClosed", result.err)
 	}
 	close(direct.release)
 
-	_ = receiveUDPWriteOutcome(t, first)
-	for i, outcome := range followers {
-		result := receiveUDPWriteOutcome(t, outcome)
-		if !errors.Is(result.err, net.ErrClosed) {
-			t.Fatalf("follower %d error = %v, want net.ErrClosed", i, result.err)
-		}
-	}
 	select {
 	case <-closed:
 	case <-time.After(2 * time.Second):

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -22,7 +23,7 @@ const (
 	opportunisticUDPReceiveMTU            = 8192
 	opportunisticUDPDefaultListenBacklog  = 128
 	opportunisticUDPDefaultReadBatchSize  = 64
-	opportunisticUDPDefaultWriteBatchSize = 32
+	opportunisticUDPDefaultWriteBatchSize = 64
 	opportunisticUDPDefaultWriteQueueSize = 4096
 )
 
@@ -53,9 +54,9 @@ type opportunisticUDPListener struct {
 	doneCh        chan struct{}
 	readDoneCh    chan struct{}
 
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	accepting bool
-	conns     map[string]*opportunisticUDPConn
+	conns     map[netip.AddrPort]*opportunisticUDPConn
 	readErr   error
 	closeErr  error
 
@@ -64,15 +65,34 @@ type opportunisticUDPListener struct {
 }
 
 type opportunisticUDPConn struct {
-	listener *opportunisticUDPListener
-	remote   net.Addr
-	buffer   *packetio.Buffer
+	listener  *opportunisticUDPListener
+	remote    net.Addr
+	remoteKey netip.AddrPort
+	buffer    *packetio.Buffer
 
 	doneCh        chan struct{}
 	closeOnce     sync.Once
 	closed        atomic.Bool
 	accepted      bool
 	writeDeadline *deadline.Deadline
+}
+
+func udpAddrPort(addr net.Addr) (netip.AddrPort, bool) {
+	if u, ok := addr.(*net.UDPAddr); ok && u != nil {
+		ap := u.AddrPort()
+		if !ap.IsValid() {
+			return netip.AddrPort{}, false
+		}
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
+	}
+	if addr == nil {
+		return netip.AddrPort{}, false
+	}
+	ap, err := netip.ParseAddrPort(addr.String())
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
 }
 
 func listenOpportunisticUDP(
@@ -139,7 +159,7 @@ func listenOpportunisticUDP(
 		doneCh:        make(chan struct{}),
 		readDoneCh:    make(chan struct{}),
 		accepting:     true,
-		conns:         make(map[string]*opportunisticUDPConn),
+		conns:         make(map[netip.AddrPort]*opportunisticUDPConn),
 	}
 	go listener.readLoop()
 	ok = true
@@ -152,8 +172,8 @@ func (l *opportunisticUDPListener) Accept() (net.PacketConn, net.Addr, error) {
 		case conn := <-l.acceptCh:
 			l.mu.Lock()
 			if !l.accepting || conn.closed.Load() {
-				if current := l.conns[conn.remote.String()]; current == conn {
-					delete(l.conns, conn.remote.String())
+				if current := l.conns[conn.remoteKey]; current == conn {
+					delete(l.conns, conn.remoteKey)
 				}
 				shouldClose := !l.accepting && len(l.conns) == 0
 				l.mu.Unlock()
@@ -267,7 +287,6 @@ func (l *opportunisticUDPListener) readBatchLoop() error {
 	messages := make([]ipv4.Message, l.readBatchSize)
 	for i := range messages {
 		messages[i].Buffers = [][]byte{make([]byte, opportunisticUDPReceiveMTU)}
-		messages[i].OOB = make([]byte, 40)
 	}
 	for {
 		n, err := l.batchRead.ReadBatch(messages, 0)
@@ -306,10 +325,21 @@ func (l *opportunisticUDPListener) connectionFor(
 	remote net.Addr,
 	payload []byte,
 ) (*opportunisticUDPConn, bool) {
+	key, valid := udpAddrPort(remote)
+	if !valid {
+		return nil, false
+	}
+
+	l.mu.RLock()
+	conn, ok := l.conns[key]
+	l.mu.RUnlock()
+	if ok && !conn.closed.Load() {
+		return conn, true
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	key := remote.String()
 	if conn, ok := l.conns[key]; ok && !conn.closed.Load() {
 		return conn, true
 	}
@@ -320,9 +350,10 @@ func (l *opportunisticUDPListener) connectionFor(
 		return nil, false
 	}
 
-	conn := &opportunisticUDPConn{
+	conn = &opportunisticUDPConn{
 		listener:      l,
 		remote:        remote,
+		remoteKey:     key,
 		buffer:        packetio.NewBuffer(),
 		doneCh:        make(chan struct{}),
 		writeDeadline: deadline.New(),
@@ -339,8 +370,8 @@ func (l *opportunisticUDPListener) connectionFor(
 
 func (l *opportunisticUDPListener) removeConn(conn *opportunisticUDPConn) {
 	l.mu.Lock()
-	if current := l.conns[conn.remote.String()]; current == conn {
-		delete(l.conns, conn.remote.String())
+	if current := l.conns[conn.remoteKey]; current == conn {
+		delete(l.conns, conn.remoteKey)
 	}
 	shouldClose := !l.accepting && len(l.conns) == 0
 	l.mu.Unlock()

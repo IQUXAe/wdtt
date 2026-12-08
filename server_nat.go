@@ -208,13 +208,13 @@ func setupFullConeNAT(wgIface string) error {
 	if err == nil {
 		err = system.setupServerInput(backend, serverNetworkInputPorts)
 	}
-	if err == nil && serverNetworkInputPorts != [2]int{} {
+	if err == nil {
 		state, readErr := readServerNetworkLease(serverNetworkConfigDir)
 		if readErr != nil || state == nil {
 			return errors.New("сетевой журнал изменён во время запуска")
 		}
 		if !state.SkipMSS {
-			if mssErr := system.setupServerMSS(backend, serverNetworkInputPorts); mssErr != nil {
+			if mssErr := system.setupServerMSS(backend); mssErr != nil {
 				log.Print("[NAT] TCP MSS clamping недоступен: ", mssErr)
 			}
 		}

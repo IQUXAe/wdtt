@@ -4,12 +4,41 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/net/ipv4"
 	"wdtt.local/proto"
 )
+
+const (
+	wgRelayDownlinkBuf   = 1024
+	wgRelayReadBatchSize = 64
+	wgRelaySocketBufSize = 4 * 1024 * 1024
+)
+
+var downlinkBufPool = sync.Pool{
+	New: func() any {
+		return make([]byte, 2048)
+	},
+}
+
+func getDownlinkBuf(size int) []byte {
+	b := downlinkBufPool.Get().([]byte)
+	if cap(b) < size {
+		b = make([]byte, size)
+	}
+	return b[:size]
+}
+
+func putDownlinkBuf(b []byte) {
+	if cap(b) < 2048 {
+		return
+	}
+	downlinkBufPool.Put(b[:cap(b)])
+}
 
 // A WireGuard peer has one roaming UDP endpoint. A deviceWGRelay gives all
 // workers of one transport session a single stable source socket and multiplexes
@@ -58,25 +87,42 @@ func (a *deviceWGAttachment) takeData(ctx context.Context) ([]byte, bool) {
 	return p.Data, ok
 }
 
-func (a *deviceWGAttachment) drainMeasured() {
+func (a *deviceWGAttachment) drainDownlink() {
 	if a.queue != nil {
-		a.queue.Drain()
+		for {
+			select {
+			case item := <-a.queue.Items:
+				putDownlinkBuf(item.Data)
+			default:
+				return
+			}
+		}
+	}
+	for {
+		select {
+		case pkt := <-a.downstream:
+			putDownlinkBuf(pkt)
+		default:
+			return
+		}
 	}
 }
 
 type deviceWGRelay struct {
-	lastOrderReport time.Time
-	uplinkOrder     proto.TransportOrder
-	key             string
-	conn            *net.UDPConn
-	mu              sync.Mutex
-	attachments     map[*deviceWGAttachment]struct{}
-	bySlot          map[uint32]*deviceWGAttachment
-	maxAttempt      map[uint32]uint64
-	order           []*deviceWGAttachment
-	rrIndex         int
-	rrCount         int
-	closed          bool
+	lastOrderReportNs atomic.Int64
+	uplinkOrder       proto.TransportOrder
+	key               string
+	conn              *net.UDPConn
+	isIPv4            bool
+	mu                sync.Mutex
+	attachments       map[*deviceWGAttachment]struct{}
+	bySlot            map[uint32]*deviceWGAttachment
+	maxAttempt        map[uint32]uint64
+	order             []*deviceWGAttachment
+	rrIndex           int
+	rrCount           int
+	closed            bool
+	closedFlag        atomic.Bool
 }
 
 var deviceWGRelays = struct {
@@ -104,11 +150,12 @@ func acquireDeviceWGRelay(
 		if err != nil {
 			return nil, nil, err
 		}
-		_ = conn.SetReadBuffer(2 * 1024 * 1024)
-		_ = conn.SetWriteBuffer(2 * 1024 * 1024)
+		_ = conn.SetReadBuffer(wgRelaySocketBufSize)
+		_ = conn.SetWriteBuffer(wgRelaySocketBufSize)
 		relay = &deviceWGRelay{
 			key:         key,
 			conn:        conn,
+			isIPv4:      remote.IP != nil && remote.IP.To4() != nil,
 			attachments: make(map[*deviceWGAttachment]struct{}),
 			bySlot:      make(map[uint32]*deviceWGAttachment),
 			maxAttempt:  make(map[uint32]uint64),
@@ -122,10 +169,10 @@ func acquireDeviceWGRelay(
 		slot:       worker.Slot,
 		attempt:    worker.Attempt,
 		conn:       clientConn,
-		downstream: make(chan []byte, 384),
+		downstream: make(chan []byte, wgRelayDownlinkBuf),
 	}
 	if proto.MetricsEnabled.Load() {
-		attachment.queue = proto.NewTransportQueue(384)
+		attachment.queue = proto.NewTransportQueue(wgRelayDownlinkBuf)
 	}
 
 	var retiredConn net.PacketConn
@@ -162,6 +209,7 @@ func (relay *deviceWGRelay) closeIfUnusedLocked(registry map[string]*deviceWGRel
 	empty := len(relay.attachments) == 0
 	if empty && !relay.closed {
 		relay.closed = true
+		relay.closedFlag.Store(true)
 		_ = relay.conn.Close()
 	}
 	relay.mu.Unlock()
@@ -172,7 +220,7 @@ func (relay *deviceWGRelay) closeIfUnusedLocked(registry map[string]*deviceWGRel
 
 func (relay *deviceWGRelay) removeAttachmentLocked(attachment *deviceWGAttachment) {
 	delete(relay.attachments, attachment)
-	attachment.drainMeasured()
+	attachment.drainDownlink()
 	for i, candidate := range relay.order {
 		if candidate == attachment {
 			relay.order = append(relay.order[:i], relay.order[i+1:]...)
@@ -203,6 +251,7 @@ func (relay *deviceWGRelay) release(attachment *deviceWGAttachment) {
 	if empty && !relay.closed {
 		relay.uplinkOrder.Report("server_uplink")
 		relay.closed = true
+		relay.closedFlag.Store(true)
 		_ = relay.conn.Close()
 	}
 	relay.mu.Unlock()
@@ -212,53 +261,72 @@ func (relay *deviceWGRelay) release(attachment *deviceWGAttachment) {
 }
 
 func (relay *deviceWGRelay) writeFrom(attachment *deviceWGAttachment, packet []byte) error {
-	relay.mu.Lock()
-	defer relay.mu.Unlock()
-	if relay.closed {
+	if relay.closedFlag.Load() || attachment.isRetired() {
 		return net.ErrClosed
 	}
-	if _, ok := relay.attachments[attachment]; !ok || attachment.isRetired() {
-		return net.ErrClosed
-	}
-	relay.uplinkOrder.Observe(packet)
-	if proto.MetricsEnabled.Load() && time.Since(relay.lastOrderReport) >= 5*time.Second {
-		relay.uplinkOrder.Report("server_uplink")
-		relay.lastOrderReport = time.Now()
+	if proto.MetricsEnabled.Load() {
+		relay.uplinkOrder.Observe(packet)
+		nowNs := time.Now().UnixNano()
+		lastNs := relay.lastOrderReportNs.Load()
+		if nowNs-lastNs >= int64(5*time.Second) && relay.lastOrderReportNs.CompareAndSwap(lastNs, nowNs) {
+			relay.uplinkOrder.Report("server_uplink")
+		}
 	}
 	_, err := relay.conn.Write(packet)
 	return err
 }
 
-func (relay *deviceWGRelay) nextAttachmentLocked() *deviceWGAttachment {
+func (relay *deviceWGRelay) dispatchPacket(packet []byte) {
+	pkt := getDownlinkBuf(len(packet))
+	copy(pkt, packet)
+
+	relay.mu.Lock()
 	if relay.closed || len(relay.order) == 0 {
-		return nil
+		relay.mu.Unlock()
+		putDownlinkBuf(pkt)
+		return
 	}
-	for attempts := 0; attempts < len(relay.order); attempts++ {
-		index := relay.rrIndex % len(relay.order)
-		attachment := relay.order[index]
-		if _, attached := relay.attachments[attachment]; attached && !attachment.isRetired() {
-			relay.rrCount++
-			if relay.rrCount >= multipathRelayChunk {
-				relay.rrIndex = (index + 1) % len(relay.order)
-				relay.rrCount = 0
-			}
-			return attachment
+
+	nw := len(relay.order)
+	idx := relay.rrIndex % nw
+	sent := false
+	for offset := 0; offset < nw; offset++ {
+		candidateIdx := (idx + offset) % nw
+		candidate := relay.order[candidateIdx]
+		if _, attached := relay.attachments[candidate]; !attached || candidate.isRetired() {
+			continue
 		}
-		relay.rrIndex = (index + 1) % len(relay.order)
+		if candidate.offerData(pkt) {
+			sent = true
+			if offset == 0 {
+				relay.rrCount++
+				if relay.rrCount >= multipathRelayChunk {
+					relay.rrIndex = (candidateIdx + 1) % nw
+					relay.rrCount = 0
+				}
+			} else {
+				relay.rrIndex = candidateIdx
+				relay.rrCount = 1
+			}
+			break
+		}
+	}
+	if !sent {
+		relay.rrIndex = (idx + 1) % nw
 		relay.rrCount = 0
 	}
-	return nil
-}
+	relay.mu.Unlock()
 
-func (relay *deviceWGRelay) dispatchPacket(packet []byte) {
-	relay.mu.Lock()
-	defer relay.mu.Unlock()
-	if chosen := relay.nextAttachmentLocked(); chosen != nil {
-		chosen.offerData(append([]byte(nil), packet...))
+	if !sent {
+		putDownlinkBuf(pkt)
 	}
 }
 
 func (relay *deviceWGRelay) readLoop() {
+	if runtime.GOOS == "linux" && relay.isIPv4 {
+		relay.readBatchLoop()
+		return
+	}
 	buf := make([]byte, 2048)
 	for {
 		n, err := relay.conn.Read(buf)
@@ -266,6 +334,27 @@ func (relay *deviceWGRelay) readLoop() {
 			return
 		}
 		relay.dispatchPacket(buf[:n])
+	}
+}
+
+func (relay *deviceWGRelay) readBatchLoop() {
+	batchConn := ipv4.NewPacketConn(relay.conn)
+	messages := make([]ipv4.Message, wgRelayReadBatchSize)
+	for i := range messages {
+		messages[i].Buffers = [][]byte{make([]byte, 2048)}
+	}
+	for {
+		n, err := batchConn.ReadBatch(messages, 0)
+		for i := 0; i < n; i++ {
+			msg := &messages[i]
+			if msg.N > 0 {
+				relay.dispatchPacket(msg.Buffers[0][:msg.N])
+			}
+			msg.N = 0
+		}
+		if err != nil {
+			return
+		}
 	}
 }
 

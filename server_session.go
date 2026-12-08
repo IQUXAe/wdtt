@@ -47,6 +47,8 @@ func (s *serverSessionSender) sendControl(payload []byte) error {
 	return err
 }
 
+const readDeadlineRefreshInterval = 15 * time.Second
+
 func (s *serverSessionSender) sendData(wgPacket []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -55,9 +57,7 @@ func (s *serverSessionSender) sendData(wgPacket []byte) error {
 		return err
 	}
 	s.buf = wire[:0]
-	_ = s.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	_, err = s.conn.WriteTo(wire, s.remote)
-	_ = s.conn.SetWriteDeadline(time.Time{})
 	return err
 }
 
@@ -140,11 +140,15 @@ func relayClientToWG(
 	defer putBuf(wireBuf)
 	defer putBuf(plainBuf)
 
+	var lastDeadline time.Time
 	for {
 		if pctx.Err() != nil {
 			return
 		}
-		_ = clientConn.SetReadDeadline(time.Now().Add(clientIdleTimeout))
+		if now := time.Now(); lastDeadline.IsZero() || now.Sub(lastDeadline) >= readDeadlineRefreshInterval {
+			_ = clientConn.SetReadDeadline(now.Add(clientIdleTimeout))
+			lastDeadline = now
+		}
 		nn, _, err := clientConn.ReadFrom(*wireBuf)
 		if err != nil {
 			return
@@ -201,8 +205,12 @@ func relayWGToClient(
 			return
 		}
 		nn := len(packet)
-		writeStarted := time.Now()
+		var writeStarted time.Time
+		if attachment.queue != nil {
+			writeStarted = time.Now()
+		}
 		err := sender.sendData(packet)
+		putDownlinkBuf(packet)
 		if attachment.queue != nil {
 			attachment.queue.NoteWrite(writeStarted, nn, err)
 		}

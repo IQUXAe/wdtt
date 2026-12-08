@@ -423,7 +423,7 @@ func TestNetworkLeaseNamespace(t *testing.T) {
 			if err := system.setupServerInput(backend, serverNetworkInputPorts); err != nil {
 				t.Fatal(err)
 			}
-			if err := system.setupServerMSS(backend, serverNetworkInputPorts); err != nil {
+			if err := system.setupServerMSS(backend); err != nil {
 				t.Fatal(err)
 			}
 			state, err := readServerNetworkLease(config)
@@ -436,6 +436,9 @@ func TestNetworkLeaseNamespace(t *testing.T) {
 					t.Fatal(err)
 				}
 				for i, expr := range networkNFTExpressions("eth0", state.InputPorts) {
+					if expr == nil {
+						continue
+					}
 					found := false
 					family, chain := networkNFTLocation(i)
 					for _, o := range objects {
@@ -476,5 +479,41 @@ func TestNetworkLeaseNamespace(t *testing.T) {
 				t.Fatal("incorrect forwarding recovery", string(v), expectedForward)
 			}
 		})
+	}
+}
+
+func TestNetworkLeaseInstallsAndCleansUpMSSWithoutManageInput(t *testing.T) {
+	f := newNetworkLeaseFixture(t)
+	old := serverNetworkInputPorts
+	serverNetworkInputPorts = [2]int{}
+	defer func() { serverNetworkInputPorts = old }()
+
+	beforeInput := append([][]string(nil), f.rules["filter/INPUT"]...)
+	if err := f.system.checkpointNetwork(f.config, "eth0", "iptables"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.system.setupIPTables("eth0", "wdtt0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.system.setupServerMSS("iptables"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.rules["mangle/FORWARD"]) != 2 {
+		t.Fatalf("mangle/FORWARD rules = %d, want 2", len(f.rules["mangle/FORWARD"]))
+	}
+	if !reflect.DeepEqual(beforeInput, f.rules["filter/INPUT"]) {
+		t.Fatal("filter/INPUT changed when manage_input is disabled")
+	}
+
+	state, err := readServerNetworkLease(f.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Process = "999999999:1:00000000-0000-0000-0000-000000000000"
+	if err := f.system.cleanupNetworkLease(f.config, state, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.rules["mangle/FORWARD"]) != 0 {
+		t.Fatalf("mangle/FORWARD rules remained after cleanup: %v", f.rules["mangle/FORWARD"])
 	}
 }

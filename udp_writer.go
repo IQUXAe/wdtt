@@ -23,23 +23,10 @@ type udpPacketWriter interface {
 	WriteTo([]byte, net.Addr) (int, error)
 }
 
-type opportunisticUDPWriteResult struct {
-	n   int
-	err error
+type udpWriteItem struct {
+	buf  []byte
+	addr net.Addr
 }
-
-type opportunisticUDPWriteRequest struct {
-	payload []byte
-	addr    net.Addr
-	result  chan opportunisticUDPWriteResult
-	state   atomic.Uint32
-}
-
-const (
-	opportunisticUDPWriteQueued uint32 = iota
-	opportunisticUDPWriteExecuting
-	opportunisticUDPWriteCanceled
-)
 
 type opportunisticUDPWriteStats struct {
 	singleWrites       atomic.Uint64
@@ -91,21 +78,16 @@ type opportunisticUDPWriter struct {
 	batch        udpBatchWriter
 	maxBatchSize int
 
-	queueMu    sync.Mutex
-	queueCond  *sync.Cond
-	queueSpace chan struct{}
-	closedCh   chan struct{}
-	queue      []*opportunisticUDPWriteRequest
-	queueHead  int
-	queueLen   int
-	leader     bool
-	closed     bool
-	closeOnce  sync.Once
+	queue     chan udpWriteItem
+	closed    atomic.Bool
+	closedCh  chan struct{}
+	doneCh    chan struct{}
+	closeOnce sync.Once
 
-	requestBatch []*opportunisticUDPWriteRequest
-	messages     []ipv4.Message
-	buffers      [][]byte
-	requestsPool sync.Pool
+	items    []udpWriteItem
+	messages []ipv4.Message
+	buffers  [][]byte
+	bufPool  sync.Pool
 
 	stats opportunisticUDPWriteStats
 }
@@ -126,20 +108,33 @@ func newOpportunisticUDPWriter(
 		direct:       direct,
 		batch:        batch,
 		maxBatchSize: maxBatchSize,
-		queueSpace:   make(chan struct{}),
+		queue:        make(chan udpWriteItem, queueSize),
 		closedCh:     make(chan struct{}),
-		queue:        make([]*opportunisticUDPWriteRequest, queueSize),
-		requestBatch: make([]*opportunisticUDPWriteRequest, maxBatchSize),
+		doneCh:       make(chan struct{}),
+		items:        make([]udpWriteItem, maxBatchSize),
 		messages:     make([]ipv4.Message, maxBatchSize),
 		buffers:      make([][]byte, maxBatchSize),
 	}
-	writer.queueCond = sync.NewCond(&writer.queueMu)
-	writer.requestsPool.New = func() any {
-		return &opportunisticUDPWriteRequest{
-			result: make(chan opportunisticUDPWriteResult, 1),
-		}
+	writer.bufPool.New = func() any {
+		return make([]byte, 2048)
 	}
+	go writer.run()
 	return writer
+}
+
+func (w *opportunisticUDPWriter) getBuf(size int) []byte {
+	b := w.bufPool.Get().([]byte)
+	if cap(b) < size {
+		return make([]byte, size)
+	}
+	return b[:size]
+}
+
+func (w *opportunisticUDPWriter) putBuf(b []byte) {
+	if b == nil || cap(b) < 2048 || cap(b) > opportunisticUDPReceiveMTU {
+		return
+	}
+	w.bufPool.Put(b[:cap(b)])
 }
 
 func (w *opportunisticUDPWriter) WriteTo(payload []byte, addr net.Addr) (int, error) {
@@ -152,58 +147,38 @@ func (w *opportunisticUDPWriter) writeTo(
 	connectionClosed <-chan struct{},
 	writeDeadline <-chan struct{},
 ) (int, error) {
-	if w == nil || w.direct == nil {
+	if w == nil || w.direct == nil || w.closed.Load() {
 		return 0, net.ErrClosed
 	}
+	if err := opportunisticUDPWriteCanceledError(connectionClosed, writeDeadline); err != nil {
+		return 0, err
+	}
 
-	for {
-		if err := opportunisticUDPWriteCanceledError(connectionClosed, writeDeadline); err != nil {
-			return 0, err
-		}
+	buf := w.getBuf(len(payload))
+	copy(buf, payload)
+	item := udpWriteItem{buf: buf, addr: addr}
 
-		w.queueMu.Lock()
-		if w.closed {
-			w.queueMu.Unlock()
-			return 0, net.ErrClosed
-		}
-		if !w.leader {
-			w.leader = true
-			w.queueMu.Unlock()
+	// Fast non-blocking enqueue avoids double-select overhead on the hot path.
+	select {
+	case w.queue <- item:
+		w.stats.observeQueueDepth(len(w.queue))
+		return len(payload), nil
+	default:
+	}
 
-			if err := opportunisticUDPWriteCanceledError(connectionClosed, writeDeadline); err != nil {
-				w.finishDirectWrite()
-				return 0, err
-			}
-			result := w.writeSingleResult(payload, addr)
-			w.finishDirectWrite()
-			return result.n, result.err
-		}
-		if w.queueLen < len(w.queue) {
-			request := w.requestsPool.Get().(*opportunisticUDPWriteRequest)
-			request.payload = append(request.payload[:0], payload...)
-			request.addr = addr
-			request.state.Store(opportunisticUDPWriteQueued)
-
-			tail := (w.queueHead + w.queueLen) % len(w.queue)
-			w.queue[tail] = request
-			w.queueLen++
-			w.stats.observeQueueDepth(w.queueLen)
-			w.queueMu.Unlock()
-
-			return w.waitForWriteResult(request, connectionClosed, writeDeadline)
-		}
-		queueSpace := w.queueSpace
-		w.queueMu.Unlock()
-
-		select {
-		case <-queueSpace:
-		case <-w.closedCh:
-			return 0, net.ErrClosed
-		case <-connectionClosed:
-			return 0, net.ErrClosed
-		case <-writeDeadline:
-			return 0, context.DeadlineExceeded
-		}
+	select {
+	case w.queue <- item:
+		w.stats.observeQueueDepth(len(w.queue))
+		return len(payload), nil
+	case <-w.closedCh:
+		w.putBuf(buf)
+		return 0, net.ErrClosed
+	case <-connectionClosed:
+		w.putBuf(buf)
+		return 0, net.ErrClosed
+	case <-writeDeadline:
+		w.putBuf(buf)
+		return 0, context.DeadlineExceeded
 	}
 }
 
@@ -224,190 +199,91 @@ func opportunisticUDPWriteCanceledError(
 	}
 }
 
-func (w *opportunisticUDPWriter) waitForWriteResult(
-	request *opportunisticUDPWriteRequest,
-	connectionClosed <-chan struct{},
-	writeDeadline <-chan struct{},
-) (int, error) {
-	select {
-	case result := <-request.result:
-		w.recycleRequest(request)
-		return result.n, result.err
-	case <-w.closedCh:
-		return w.cancelQueuedWriteOrWait(request, net.ErrClosed)
-	case <-connectionClosed:
-		return w.cancelQueuedWriteOrWait(request, net.ErrClosed)
-	case <-writeDeadline:
-		return w.cancelQueuedWriteOrWait(request, context.DeadlineExceeded)
-	}
-}
-
-func (w *opportunisticUDPWriter) cancelQueuedWriteOrWait(
-	request *opportunisticUDPWriteRequest,
-	err error,
-) (int, error) {
-	if request.state.CompareAndSwap(
-		opportunisticUDPWriteQueued,
-		opportunisticUDPWriteCanceled,
-	) {
-		return 0, err
-	}
-	result := <-request.result
-	w.recycleRequest(request)
-	return result.n, result.err
-}
-
-func (w *opportunisticUDPWriter) finishDirectWrite() {
-	w.queueMu.Lock()
-	if w.queueLen == 0 {
-		w.leader = false
-		w.queueCond.Broadcast()
-		w.queueMu.Unlock()
-		return
-	}
-	w.queueMu.Unlock()
-	go w.drainQueue()
-}
-
-func (w *opportunisticUDPWriter) recycleRequest(request *opportunisticUDPWriteRequest) {
-	select {
-	case <-request.result:
-	default:
-	}
-	if cap(request.payload) > opportunisticUDPReceiveMTU {
-		request.payload = nil
-	} else {
-		request.payload = request.payload[:0]
-	}
-	request.addr = nil
-	w.requestsPool.Put(request)
-}
-
 func (w *opportunisticUDPWriter) Close() {
 	if w == nil {
 		return
 	}
 	w.closeOnce.Do(func() {
-		w.queueMu.Lock()
-		w.closed = true
+		w.closed.Store(true)
 		close(w.closedCh)
-		for w.leader {
-			w.queueCond.Wait()
-		}
-		w.queueMu.Unlock()
+		<-w.doneCh
 	})
 }
 
-func (w *opportunisticUDPWriter) drainQueue() {
+func (w *opportunisticUDPWriter) queueDepth() int {
+	return len(w.queue)
+}
+
+func (w *opportunisticUDPWriter) run() {
+	defer close(w.doneCh)
 	for {
-		w.queueMu.Lock()
-		if w.closed {
-			w.failQueuedLocked(net.ErrClosed)
-			w.leader = false
-			w.queueCond.Broadcast()
-			w.queueMu.Unlock()
-			return
-		}
-		if w.queueLen == 0 {
-			w.leader = false
-			w.queueCond.Broadcast()
-			w.queueMu.Unlock()
+		var first udpWriteItem
+		select {
+		case item := <-w.queue:
+			first = item
+		case <-w.closedCh:
+			w.drainQueuedOnClose()
 			return
 		}
 
-		count := min(w.queueLen, w.maxBatchSize)
-		for i := 0; i < count; i++ {
-			index := (w.queueHead + i) % len(w.queue)
-			w.requestBatch[i] = w.queue[index]
-			w.queue[index] = nil
-		}
-		w.queueHead = (w.queueHead + count) % len(w.queue)
-		w.queueLen -= count
-		close(w.queueSpace)
-		w.queueSpace = make(chan struct{})
-		w.queueMu.Unlock()
-
-		activeCount := 0
-		for i := 0; i < count; i++ {
-			request := w.requestBatch[i]
-			if request.state.CompareAndSwap(
-				opportunisticUDPWriteQueued,
-				opportunisticUDPWriteExecuting,
-			) {
-				w.requestBatch[activeCount] = request
-				activeCount++
-			} else {
-				w.recycleRequest(request)
+		w.items[0] = first
+		count := 1
+	drainLoop:
+		for count < w.maxBatchSize {
+			select {
+			case item := <-w.queue:
+				w.items[count] = item
+				count++
+			default:
+				break drainLoop
 			}
 		}
-		w.processWriteRequests(w.requestBatch[:activeCount], w.messages, w.buffers)
+
+		w.flushBatch(w.items[:count])
 		for i := 0; i < count; i++ {
-			w.requestBatch[i] = nil
+			w.putBuf(w.items[i].buf)
+			w.items[i] = udpWriteItem{}
 		}
 	}
 }
 
-func (w *opportunisticUDPWriter) failQueuedLocked(err error) {
-	for w.queueLen > 0 {
-		request := w.queue[w.queueHead]
-		w.queue[w.queueHead] = nil
-		w.queueHead = (w.queueHead + 1) % len(w.queue)
-		w.queueLen--
-		if request.state.CompareAndSwap(
-			opportunisticUDPWriteQueued,
-			opportunisticUDPWriteExecuting,
-		) {
-			w.stats.writeErrors.Add(1)
-			request.result <- opportunisticUDPWriteResult{err: err}
-		} else {
-			w.recycleRequest(request)
+func (w *opportunisticUDPWriter) drainQueuedOnClose() {
+	for {
+		select {
+		case item := <-w.queue:
+			w.putBuf(item.buf)
+		default:
+			return
 		}
 	}
 }
 
-func (w *opportunisticUDPWriter) queueDepth() int {
-	w.queueMu.Lock()
-	defer w.queueMu.Unlock()
-	return w.queueLen
-}
-
-func (w *opportunisticUDPWriter) processWriteRequests(
-	requests []*opportunisticUDPWriteRequest,
-	messages []ipv4.Message,
-	buffers [][]byte,
-) {
-	if len(requests) == 0 {
+func (w *opportunisticUDPWriter) flushBatch(items []udpWriteItem) {
+	if len(items) == 0 {
 		return
 	}
-	if len(requests) == 1 || w.batch == nil {
-		for _, request := range requests {
-			w.writeSingle(request)
+	if len(items) == 1 || w.batch == nil {
+		for _, item := range items {
+			w.writeSingle(item.buf, item.addr)
 		}
 		return
 	}
 
-	for i, request := range requests {
-		buffers[i] = request.payload
-		messages[i] = ipv4.Message{
-			Buffers: buffers[i : i+1],
-			Addr:    request.addr,
+	for i, item := range items {
+		w.buffers[i] = item.buf
+		w.messages[i] = ipv4.Message{
+			Buffers: w.buffers[i : i+1],
+			Addr:    item.addr,
 		}
 	}
-	w.writeBatch(requests, messages[:len(requests)])
-	for i := range requests {
-		buffers[i] = nil
-		messages[i] = ipv4.Message{}
+	w.writeBatch(items, w.messages[:len(items)])
+	for i := range items {
+		w.buffers[i] = nil
+		w.messages[i] = ipv4.Message{}
 	}
 }
 
-func (w *opportunisticUDPWriter) writeSingle(request *opportunisticUDPWriteRequest) {
-	request.result <- w.writeSingleResult(request.payload, request.addr)
-}
-
-func (w *opportunisticUDPWriter) writeSingleResult(
-	payload []byte,
-	addr net.Addr,
-) opportunisticUDPWriteResult {
+func (w *opportunisticUDPWriter) writeSingle(payload []byte, addr net.Addr) {
 	w.stats.singleWrites.Add(1)
 	n, err := w.direct.WriteTo(payload, addr)
 	if err == nil && n != len(payload) {
@@ -416,16 +292,15 @@ func (w *opportunisticUDPWriter) writeSingleResult(
 	if err != nil {
 		w.stats.writeErrors.Add(1)
 	}
-	return opportunisticUDPWriteResult{n: n, err: err}
 }
 
 func (w *opportunisticUDPWriter) writeBatch(
-	requests []*opportunisticUDPWriteRequest,
+	items []udpWriteItem,
 	messages []ipv4.Message,
 ) {
 	sent := 0
-	for sent < len(requests) {
-		remaining := len(requests) - sent
+	for sent < len(items) {
+		remaining := len(items) - sent
 		w.stats.batchCalls.Add(1)
 		n, err := w.batch.WriteBatch(messages[sent:], 0)
 		if n < 0 || n > remaining {
@@ -434,31 +309,19 @@ func (w *opportunisticUDPWriter) writeBatch(
 		}
 		if n > 0 {
 			w.stats.batchMessages.Add(uint64(n))
-			for i := sent; i < sent+n; i++ {
-				requests[i].result <- opportunisticUDPWriteResult{
-					n: len(requests[i].payload),
-				}
-			}
 			sent += n
 		}
-
 		if n < remaining {
 			w.stats.partialBatchWrites.Add(1)
 		}
 		if err != nil {
-			unsent := len(requests) - sent
+			unsent := len(items) - sent
 			w.stats.writeErrors.Add(uint64(unsent))
-			for i := sent; i < len(requests); i++ {
-				requests[i].result <- opportunisticUDPWriteResult{err: err}
-			}
 			return
 		}
 		if n == 0 {
-			unsent := len(requests) - sent
+			unsent := len(items) - sent
 			w.stats.writeErrors.Add(uint64(unsent))
-			for i := sent; i < len(requests); i++ {
-				requests[i].result <- opportunisticUDPWriteResult{err: io.ErrNoProgress}
-			}
 			return
 		}
 	}
