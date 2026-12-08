@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
+	"net"
 	"testing"
 	"time"
 )
@@ -247,5 +249,78 @@ func TestSleepAndWakeReachEverySupportedWorkerCount(t *testing.T) {
 				t.Fatalf("%d workers: worker %d missed wake notification", workerCount, worker.ID)
 			}
 		}
+	}
+}
+
+func TestDispatcherLocalUDPBatchRoundTrip(t *testing.T) {
+	localConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localConn.Close()
+
+	wgPeer, err := net.DialUDP("udp4", nil, localConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wgPeer.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stats := NewStats()
+	disp := NewDispatcher(ctx, localConn, stats)
+	defer func() {
+		cancel()
+		_ = localConn.Close()
+		disp.Shutdown()
+	}()
+
+	slot := &WorkerSlot{
+		ID:     1,
+		SendCh: make(chan []byte, 128),
+	}
+	disp.Register(slot)
+
+	const burstCount = 40
+	for i := 0; i < burstCount; i++ {
+		pkt := wireGuardTestPacket(4, 64)
+		pkt[16] = byte(i)
+		if _, err := wgPeer.Write(pkt); err != nil {
+			t.Fatalf("wgPeer Write %d: %v", i, err)
+		}
+	}
+
+	seenUp := make(map[byte]bool, burstCount)
+	deadline := time.After(2 * time.Second)
+	for len(seenUp) < burstCount {
+		select {
+		case pkt := <-slot.SendCh:
+			seenUp[pkt[16]] = true
+			putPktBuf(pkt)
+		case <-deadline:
+			t.Fatalf("received %d/%d uplink packets", len(seenUp), burstCount)
+		}
+	}
+
+	for i := 0; i < burstCount; i++ {
+		pkt := getPktBuf(64)
+		binary.LittleEndian.PutUint32(pkt[:4], 4)
+		pkt[16] = byte(i + 100)
+		disp.ReturnCh <- pkt
+	}
+
+	buf := make([]byte, 256)
+	seenDown := make(map[byte]bool, burstCount)
+	_ = wgPeer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for len(seenDown) < burstCount {
+		n, err := wgPeer.Read(buf)
+		if err != nil {
+			t.Fatalf("wgPeer Read (%d/%d): %v", len(seenDown), burstCount, err)
+		}
+		if n != 64 {
+			t.Fatalf("unexpected downlink packet len %d", n)
+		}
+		seenDown[buf[16]] = true
 	}
 }

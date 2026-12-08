@@ -16,12 +16,13 @@ import (
 )
 
 const (
-	workerSendBuf                = 128
+	workerSendBuf                = 512
 	sessionReadTimeout           = 30 * time.Second
+	readDeadlineRefreshInterval  = 5 * time.Second
 	keepalivePongTimeout         = 75 * time.Second
 	unansweredUserTrafficTimeout = 45 * time.Second
 	readBufSize                  = 1600
-	socketBufSize                = 625 * 1024
+	socketBufSize                = 2 * 1024 * 1024
 	keepaliveInterval            = 15 * time.Second
 	workerWakeProbeRetryInterval = 3 * time.Second
 	workerWakeProbeTimeout       = 12 * time.Second
@@ -310,7 +311,7 @@ func RunSession(
 		_ = sel.relay.SetWriteDeadline(time.Time{})
 		return err
 	}
-	writeData := func(wgPacket []byte, timeout time.Duration) error {
+	writeData := func(wgPacket []byte, _ time.Duration) error {
 		relayWriteMu.Lock()
 		defer relayWriteMu.Unlock()
 		wire, err := proto.MaskData(wireWriteBuf[:0], tp.WrapKey, wgPacket, obfsCfg, obfsWrite)
@@ -318,9 +319,7 @@ func RunSession(
 			return err
 		}
 		wireWriteBuf = wire[:0]
-		_ = sel.relay.SetWriteDeadline(time.Now().Add(timeout))
 		_, err = sel.relay.WriteTo(wire, peer)
-		_ = sel.relay.SetWriteDeadline(time.Time{})
 		return err
 	}
 	writeKeepalive := func(_ time.Time) bool {
@@ -474,7 +473,10 @@ func runSessionSendLoop(
 			pkt = p
 		}
 		userTraffic := d.isUserPacket(pkt)
-		writeStarted := time.Now()
+		var writeStarted time.Time
+		if slot.queue != nil {
+			writeStarted = time.Now()
+		}
 		writeErr := writeData(pkt, sessionReadTimeout)
 		if slot.queue != nil {
 			slot.queue.NoteWrite(writeStarted, len(pkt), writeErr)
@@ -484,7 +486,7 @@ func runSessionSendLoop(
 			log.Printf("[ВОРКЕР #%d] Ошибка Writer: %v", sessionID, writeErr)
 			return
 		}
-		if userTraffic {
+		if userTraffic && d.needsUserTrafficTimestamp() {
 			d.noteUserTrafficSent(time.Now())
 		}
 	}
@@ -517,14 +519,19 @@ func runSessionRecvLoop(
 	}
 
 	wireBuf := make([]byte, readBufSize+proto.MaxWireOverhead)
+	var lastDeadline time.Time
 	for {
-		_ = relay.SetReadDeadline(time.Now().Add(sessionReadTimeout))
+		if now := time.Now(); lastDeadline.IsZero() || now.Sub(lastDeadline) >= readDeadlineRefreshInterval {
+			_ = relay.SetReadDeadline(now.Add(sessionReadTimeout))
+			lastDeadline = now
+		}
 		n, _, readErr := relay.ReadFrom(wireBuf)
 		if readErr != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
+				lastDeadline = time.Time{}
 				continue
 			}
 			log.Printf("[ВОРКЕР #%d] Ошибка Reader: %v", sessionID, readErr)

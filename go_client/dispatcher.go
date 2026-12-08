@@ -5,10 +5,12 @@ import (
 	"encoding/binary"
 	"log"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/net/ipv4"
 	"wdtt.local/proto"
 )
 
@@ -44,7 +46,8 @@ func putPktBuf(b []byte) {
 }
 
 const (
-	returnChBuf           = 384
+	returnChBuf           = 1024
+	localRelayBatchSize   = 32
 	deviceWakeHealthGrace = 60 * time.Second
 
 	// chunkSize — количество последовательных пакетов, отправляемых в один worker
@@ -55,7 +58,7 @@ const (
 	// интерпретирует reorder как потери → cwnd collapse → скорость single-flow
 	// падает до ~8 KB/s.
 	//
-	// С chunk=16 пакеты реже перескакивают между путями с разной задержкой. Это
+	// С chunk=64 пакеты реже перескакивают между путями с разной задержкой. Это
 	// уменьшает reorder на активной многоканальной сессии, сохраняя равномерную
 	// загрузку всех workers.
 	// Chunk не гарантирует порядок доставки: очереди и задержки путей различаются.
@@ -63,7 +66,7 @@ const (
 	//
 	// Все workers по-прежнему получают одинаковую долю трафика за полный цикл;
 	// фактический выигрыш зависит от различия задержек между TURN-путями.
-	chunkSize = 16
+	chunkSize = 64
 )
 
 type WorkerSlot struct {
@@ -206,6 +209,10 @@ func (d *Dispatcher) Unregister(slot *WorkerSlot) {
 	if generation := d.wakeGeneration.Load(); generation > 0 && !d.deviceSleeping.Load() {
 		d.logWakeStatus(generation)
 	}
+}
+
+func (d *Dispatcher) needsUserTrafficTimestamp() bool {
+	return !d.unansweredUserTrafficHealthDisabled.Load() && d.firstUnansweredUserTxAt.Load() == 0
 }
 
 func (d *Dispatcher) noteUserTrafficSent(now time.Time) {
@@ -361,6 +368,21 @@ func (d *Dispatcher) claimStalledUserTraffic(now time.Time, timeout time.Duratio
 	return stalledFor, true
 }
 
+func localIPv4BatchConn(conn relayPacketIO) *ipv4.PacketConn {
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+		return nil
+	}
+	uc, ok := conn.(*net.UDPConn)
+	if !ok || uc == nil {
+		return nil
+	}
+	la, ok := uc.LocalAddr().(*net.UDPAddr)
+	if !ok || la.IP == nil || la.IP.To4() == nil {
+		return nil
+	}
+	return ipv4.NewPacketConn(uc)
+}
+
 // readLoop читает WireGuard-пакеты и распределяет по workers chunk'ами.
 //
 // Логика: отправляем chunkSize подряд пакетов в один worker, потом переходим
@@ -369,6 +391,10 @@ func (d *Dispatcher) claimStalledUserTraffic(now time.Time, timeout time.Duratio
 // способность зависят от потерь, очередей и задержек отдельных путей.
 func (d *Dispatcher) readLoop() {
 	defer d.wg.Done()
+	if batchConn := localIPv4BatchConn(d.localConn); batchConn != nil {
+		d.readBatchLoop(batchConn)
+		return
+	}
 
 	for {
 		if err := d.ctx.Err(); err != nil {
@@ -391,6 +417,49 @@ func (d *Dispatcher) readLoop() {
 		d.clientAddr.Store(&addr)
 		d.stats.TotalBytesUp.Add(int64(n))
 		d.dispatchPacket(pkt)
+	}
+}
+
+func (d *Dispatcher) readBatchLoop(batchConn *ipv4.PacketConn) {
+	messages := make([]ipv4.Message, localRelayBatchSize)
+	for i := range messages {
+		messages[i].Buffers = [][]byte{make([]byte, 2048)}
+	}
+	for {
+		if d.ctx.Err() != nil {
+			return
+		}
+		n, err := batchConn.ReadBatch(messages, 0)
+		if n > 0 {
+			var batchBytes int64
+			var lastAddr net.Addr
+			for i := 0; i < n; i++ {
+				msg := &messages[i]
+				if msg.N > 0 {
+					if msg.Addr != nil {
+						lastAddr = msg.Addr
+					}
+					pkt := getPktBuf(msg.N)
+					copy(pkt, msg.Buffers[0][:msg.N])
+					batchBytes += int64(msg.N)
+					d.dispatchPacket(pkt)
+				}
+				msg.N = 0
+			}
+			if lastAddr != nil {
+				addr := lastAddr
+				d.clientAddr.Store(&addr)
+			}
+			if batchBytes > 0 {
+				d.stats.TotalBytesUp.Add(batchBytes)
+			}
+		}
+		if err != nil {
+			if d.ctx.Err() != nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 }
 
@@ -450,6 +519,10 @@ func (d *Dispatcher) dispatchPacket(pkt []byte) {
 
 func (d *Dispatcher) writeLoop() {
 	defer d.wg.Done()
+	if batchConn := localIPv4BatchConn(d.localConn); batchConn != nil {
+		d.writeBatchLoop(batchConn)
+		return
+	}
 
 	for {
 		select {
@@ -472,5 +545,90 @@ func (d *Dispatcher) writeLoop() {
 			d.stats.TotalBytesDown.Add(int64(len(pkt)))
 			putPktBuf(pkt)
 		}
+	}
+}
+
+func (d *Dispatcher) writeBatchLoop(batchConn *ipv4.PacketConn) {
+	pkts := make([][]byte, localRelayBatchSize)
+	messages := make([]ipv4.Message, localRelayBatchSize)
+	buffers := make([][]byte, localRelayBatchSize)
+
+	for {
+		var first []byte
+		select {
+		case <-d.ctx.Done():
+			return
+		case p := <-d.ReturnCh:
+			first = p
+		}
+
+		pkts[0] = first
+		count := 1
+	drainLoop:
+		for count < localRelayBatchSize {
+			select {
+			case p := <-d.ReturnCh:
+				pkts[count] = p
+				count++
+			default:
+				break drainLoop
+			}
+		}
+
+		addrPtr := d.clientAddr.Load()
+		if addrPtr == nil {
+			for i := 0; i < count; i++ {
+				putPktBuf(pkts[i])
+				pkts[i] = nil
+			}
+			continue
+		}
+		addr := *addrPtr
+
+		var totalBytes int64
+		for i := 0; i < count; i++ {
+			d.downlinkOrder.Observe(pkts[i])
+			totalBytes += int64(len(pkts[i]))
+		}
+
+		var writeErr error
+		if count == 1 {
+			_, writeErr = d.localConn.WriteTo(pkts[0], addr)
+		} else {
+			for i := 0; i < count; i++ {
+				buffers[i] = pkts[i]
+				messages[i] = ipv4.Message{
+					Buffers: buffers[i : i+1],
+					Addr:    addr,
+				}
+			}
+			sent := 0
+			for sent < count {
+				n, err := batchConn.WriteBatch(messages[sent:count], 0)
+				if n > 0 {
+					sent += n
+				}
+				if err != nil {
+					writeErr = err
+					break
+				}
+				if n == 0 {
+					break
+				}
+			}
+			for i := 0; i < count; i++ {
+				buffers[i] = nil
+				messages[i] = ipv4.Message{}
+			}
+		}
+
+		for i := 0; i < count; i++ {
+			putPktBuf(pkts[i])
+			pkts[i] = nil
+		}
+		if writeErr != nil && d.ctx.Err() != nil {
+			return
+		}
+		d.stats.TotalBytesDown.Add(totalBytes)
 	}
 }
