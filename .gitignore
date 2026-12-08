@@ -65,6 +65,7 @@ secrets*.json
 .codex-local/
 AGENTS.md
 agents.md
+/android/
 /docs/*
 !/docs/icon-sources/
 /docs/icon-sources/*

@@ -166,79 +166,6 @@ func TestServerNFTRejectsUnreadableStateAndFailedWrites(t *testing.T) {
 	}
 }
 
-func serverDeployTestSource(t *testing.T) string {
-	t.Helper()
-	source, err := os.ReadFile("app/src/main/assets/deploy.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	end := strings.LastIndex(string(source), "\nmain \"$@\"")
-	if end < 0 {
-		t.Fatal("deploy entry point not found")
-	}
-	// Source function definitions only. Replace logging so even error-path tests
-	// never create host install logs or invoke the installer entry point.
-	return string(source[:end]) + "\nlog_info() { printf '%s\\n' \"$*\"; }; log_warn() { printf '%s\\n' \"$*\" >&2; }; log_error() { printf '%s\\n' \"$*\" >&2; };\n"
-}
-
-func TestServerDeployWANDetectionAndFirewallFailures(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("bash fixture")
-	}
-	source := serverDeployTestSource(t)
-	mock := `
-ip() {
-    case "$*" in
-        '-4 route show default') printf '%s\n' "$TEST_ROUTES"; return "${TEST_ROUTE_EXIT:-0}" ;;
-        '-4 -o addr show up scope global') printf '%s\n' "$TEST_ADDRESSES" ;;
-        'link show dev '*) case "|$TEST_INTERFACES|" in *"|$4|"*) return 0;; *) return 1;; esac ;;
-        *) return 1 ;;
-    esac
-}
-`
-	for _, test := range []struct {
-		name, routes, addresses, interfaces, want string
-	}{
-		{"via", "default via 192.0.2.1 dev eth0", "", "eth0", "eth0"},
-		{"direct", "default dev eth0 scope link", "", "eth0", "eth0"},
-		{"LXC fallback", "", "2: eth0@if12 inet 192.0.2.2/24 scope global eth0", "eth0", "eth0"},
-		{"actual at name", "", "2: wan@home inet 192.0.2.2/24 scope global wan@home", "wan@home", "wan@home"},
-		{"multiple addresses", "", "2: eth0@if12 inet 192.0.2.2/24\n2: eth0@if12 inet 192.0.2.3/24", "eth0", "eth0"},
-		{"ambiguous", "", "2: eth0 inet 192.0.2.2/24\n3: eth1 inet 192.0.3.2/24", "eth0|eth1", ""},
-		{"not ready", "", "", "eth0", ""},
-		{"blocked", "blackhole default", "2: eth0 inet 192.0.2.2/24", "eth0", ""},
-		{"own interface", "default dev wdtt0", "", "wdtt0", ""},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			cmd := exec.Command("bash")
-			cmd.Stdin = strings.NewReader(source + mock + "\ndetect_wan_interface\n")
-			cmd.Env = append(os.Environ(), "TEST_ROUTES="+test.routes, "TEST_ADDRESSES="+test.addresses, "TEST_INTERFACES="+test.interfaces)
-			output, err := cmd.CombinedOutput()
-			if strings.TrimSpace(string(output)) != test.want || (err == nil) != (test.want != "") {
-				t.Fatalf("output %q err %v; want %q", output, err, test.want)
-			}
-		})
-	}
-	for _, function := range []string{"fw_add_masquerade eth0 10.66.66.0/24", "fw_add_forward", "fw_add_input_udp 56000", "fw_add_input_tcp 22", "mirror_port_to_iptables tcp 22 fixture"} {
-		for _, backend := range []string{"iptables", "nft", "none"} {
-			if (strings.Contains(function, "input") || strings.Contains(function, "mirror")) && backend != "iptables" {
-				continue
-			}
-			cmd := exec.Command("bash")
-			cmd.Stdin = strings.NewReader(source + "\niptables() { return 2; }; nft() { return 2; }; FW_BACKEND=" + backend + "; " + function + "\n")
-			if output, err := cmd.CombinedOutput(); err == nil {
-				t.Fatalf("%s %s returned false success: %s", backend, function, output)
-			}
-		}
-	}
-	cmd := exec.Command("bash")
-	cmd.Stdin = strings.NewReader(source + mock + "\ndetect_wan_interface\n")
-	cmd.Env = append(os.Environ(), "TEST_ROUTE_EXIT=2", "TEST_ROUTES=", "TEST_ADDRESSES=2: eth0 inet 192.0.2.2/24", "TEST_INTERFACES=eth0")
-	if output, err := cmd.CombinedOutput(); err == nil || strings.TrimSpace(string(output)) != "" {
-		t.Fatalf("failed route lookup was silently accepted: %s %v", output, err)
-	}
-}
-
 // This helper can only modify an explicitly different network namespace. The
 // parent test and ordinary `go test` process never configure host networking.
 func requireNATTestNamespace(t *testing.T) *os.File {
@@ -484,24 +411,6 @@ func TestServerNATNetworkNamespace(t *testing.T) {
 		}
 		if _, err := native.nftPlan(state, "eth0", "wdtt0"); err == nil {
 			t.Fatal("incompatible base chain accepted")
-		}
-	})
-	t.Run("Android deploy uses real iptables and native nft", func(t *testing.T) {
-		for _, backend := range []string{"iptables", "nft"} {
-			natTestCommand(t, "nft", "flush", "ruleset") // isolated namespace only
-			cmd := exec.Command("bash")
-			cmd.Stdin = strings.NewReader(serverDeployTestSource(t) + "\nFW_BACKEND=" + backend + "\nsetup_nat_and_firewall\n")
-			if output, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("%s deploy failed: %v\n%s", backend, err, output)
-			}
-			selected := system
-			if backend == "nft" {
-				selected.exists = func(name string) bool { return name == "nft" }
-			}
-			if _, err := selected.setup("wdtt0"); err != nil {
-				t.Fatal("runtime failed after deploy", err)
-			}
-			proveTraffic(t)
 		}
 	})
 }

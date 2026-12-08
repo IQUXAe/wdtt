@@ -243,63 +243,6 @@ func TestNetworkLeaseUnavailableMSSDoesNotBlockVPNOrRecovery(t *testing.T) {
 	}
 }
 
-func TestDeployServiceMigrationRemovesOnlyKnownHooks(t *testing.T) {
-	source, err := os.ReadFile("app/src/main/assets/deploy.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	function := "secure_wdtt_service() {" + strings.SplitN(strings.SplitN(string(source), "secure_wdtt_service() {", 2)[1], "# Updating an established", 2)[0]
-	for _, extra := range []string{"", " --manage-input=false", " \\\n -max-passwords 77"} {
-		for _, changed := range []bool{false, true} {
-			t.Run(map[bool]string{false: "canonical", true: "changed-since-backup"}[changed], func(t *testing.T) {
-				dir := t.TempDir()
-				unit := "# Managed by WDTT Plus Android deploy\n# WDTT deploy compatibility: 1\n[Service]\n" +
-					"ExecStartPre=-/usr/bin/env bash -c \"ip link show wdtt0 >/dev/null 2>&1 && ip link del wdtt0 2>/dev/null || true\"\n"
-				permit := func(protocol, port string) string {
-					return "iptables -C INPUT -p " + protocol + " --dport " + port + " -m comment --comment WDTT_MANAGED -j ACCEPT 2>/dev/null || iptables -I INPUT -p " + protocol + " --dport " + port + " -m comment --comment WDTT_MANAGED -j ACCEPT;"
-				}
-				unit += "ExecStartPre=-/usr/bin/env bash -c \"if command -v iptables >/dev/null 2>&1; then " + permit("udp", "56000") + " " + permit("udp", "56001") + " " + permit("tcp", "2222") + " fi\"\n"
-				custom := "ExecStartPre=/bin/echo operator-hook\nEnvironment=OPERATOR=keep\n"
-				start := "ExecStart=/usr/local/bin/wdtt-server -listen 0.0.0.0:56000 -config-dir /etc/wdtt -wg-port 56001" + extra
-				unit += custom + start + "\n"
-				for _, name := range []string{"unit", "before"} {
-					if err := os.WriteFile(filepath.Join(dir, name), []byte(unit), 0600); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if changed {
-					if err := os.WriteFile(filepath.Join(dir, "before"), []byte("different"), 0600); err != nil {
-						t.Fatal(err)
-					}
-				}
-				cmd := exec.Command("bash", "-c", "set -euo pipefail\nWDTT_SYSTEMD_UNIT_PATH=$1/unit\nWDTT_SERVICE_BASELINE=$1/before\nWDTT_EXPECTED_UNIT=$1/expected\nsystemctl() { :; }\n"+function+"\nsecure_wdtt_service\n", "fixture", dir)
-				output, err := cmd.CombinedOutput()
-				actual, _ := os.ReadFile(filepath.Join(dir, "unit"))
-				if changed {
-					if err == nil || string(actual) != unit {
-						t.Fatal("changed unit overwritten", err, string(output))
-					}
-					return
-				}
-				if err != nil {
-					t.Fatal(err, string(output))
-				}
-				suffix := " -manage-input"
-				if extra != "" {
-					suffix = ""
-				}
-				if strings.Contains(string(actual), "iptables") || strings.Contains(string(actual), "ip link del") || !strings.Contains(string(actual), custom) || !strings.Contains(string(actual), start+suffix+"\n") {
-					t.Fatal("unsafe migration", string(actual))
-				}
-				expected, _ := os.ReadFile(filepath.Join(dir, "expected"))
-				if string(expected) != string(actual) {
-					t.Fatal("unbound unit result")
-				}
-			})
-		}
-	}
-}
-
 func TestNetworkLeaseKeepsForwardingWhenAnotherManagerChangesNetwork(t *testing.T) {
 	f := newNetworkLeaseFixture(t)
 	s := f.start()
