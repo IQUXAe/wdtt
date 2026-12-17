@@ -28,6 +28,15 @@ func ValidSessionID(id string) bool {
 	return true
 }
 
+// NormalizeSessionID trims whitespace and returns id if ValidSessionID(id) is true.
+func NormalizeSessionID(id string) string {
+	trimmed := strings.TrimSpace(id)
+	if !ValidSessionID(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
 // FormatHello encodes the multipath worker attachment request.
 func FormatHello(sessionID string, worker Worker) ([]byte, error) {
 	if !ValidSessionID(sessionID) {

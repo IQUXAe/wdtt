@@ -45,4 +45,11 @@ func TestHelloRejectsInvalidInputs(t *testing.T) {
 			t.Fatalf("ParseHello(%q) accepted invalid hello", raw)
 		}
 	}
+
+	if got := NormalizeSessionID("  session_0123456789abcdef  "); got != "session_0123456789abcdef" {
+		t.Fatalf("NormalizeSessionID = %q", got)
+	}
+	if got := NormalizeSessionID("short"); got != "" {
+		t.Fatalf("NormalizeSessionID(short) = %q, want empty", got)
+	}
 }

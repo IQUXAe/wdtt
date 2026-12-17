@@ -247,6 +247,47 @@ func TestMaskUnmaskLargePacketHeaderOnlyAndSmallPacketFull(t *testing.T) {
 	}
 }
 
+func TestMaskDataUsesCompactPaddingOnLargePackets(t *testing.T) {
+	key := testObfsKey(t, "compact-pad")
+	cfg := NewObfsConfig()
+	state := NewObfsState()
+	large := make([]byte, 1280)
+	large[0] = 4
+
+	for i := 0; i < 64; i++ {
+		wire, err := MaskData(nil, key, large, cfg, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		maxExpected := len(large) + RTPHeaderLen + DefaultPaddingMax
+		if len(wire) > maxExpected {
+			t.Fatalf("large packet padded len = %d > %d", len(wire), maxExpected)
+		}
+	}
+}
+
+func TestPacketBufPoolAndWGKeyConversions(t *testing.T) {
+	buf := GetPacketBuf(1500)
+	if len(buf) != 1500 || cap(buf) < DefaultPacketBufSize {
+		t.Fatalf("unexpected GetPacketBuf(1500): len=%d cap=%d", len(buf), cap(buf))
+	}
+	PutPacketBuf(buf)
+
+	raw := bytes.Repeat([]byte{0x42}, wgKeyLen)
+	b64 := base64.StdEncoding.EncodeToString(raw)
+	hexKey, err := WGKeyToHex(b64)
+	if err != nil || len(hexKey) != 64 {
+		t.Fatalf("WGKeyToHex: hex=%q err=%v", hexKey, err)
+	}
+	roundTrip, err := WGHexToBase64(hexKey)
+	if err != nil || roundTrip != b64 {
+		t.Fatalf("WGHexToBase64 = %q, want %q (err=%v)", roundTrip, b64, err)
+	}
+	if _, err := WGHexToBase64("abcd"); err == nil {
+		t.Fatal("WGHexToBase64 accepted short hex")
+	}
+}
+
 func BenchmarkMaskData1280(b *testing.B) {
 	key, _ := ParseObfsKey("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
 	cfg := &ObfsConfig{SSRC: 0x11223344, PayloadType: RTPPayloadType, PaddingMax: DefaultPaddingMax}

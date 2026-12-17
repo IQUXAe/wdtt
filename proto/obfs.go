@@ -21,8 +21,11 @@ const (
 	RTPPayloadType uint8 = 111
 	// KeepaliveByte is the single-byte control keepalive payload.
 	KeepaliveByte byte = 0xFF
-	// DefaultPaddingMax is the default max random RTP padding on regular packets.
-	DefaultPaddingMax = 24
+	// DefaultPaddingMax caps random RTP padding on large data packets so bulk
+	// throughput keeps maximum MTU headroom while retaining valid RTP padding.
+	DefaultPaddingMax = 4
+	// ControlPaddingMax randomizes control packet sizes (hello, keepalive).
+	ControlPaddingMax = 24
 	// SmallPacketPaddingMax hides fixed-size WireGuard handshake/keepalive lengths.
 	SmallPacketPaddingMax = 48
 	// SmallPacketThreshold is the WG payload size below which wider padding applies.
@@ -202,7 +205,11 @@ func SealControl(dst, key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([
 	}
 	seq, ts := state.nextSeqTs()
 	nonce := buildNonce(cfg.SSRC, seq, ts, 0x01)
-	padRand := randomPadLen(cfg.PaddingMax)
+	maxPad := cfg.PaddingMax
+	if maxPad > 0 && maxPad < ControlPaddingMax {
+		maxPad = ControlPaddingMax
+	}
+	padRand := randomPadLen(maxPad)
 	padTotal := padRand + 1
 	outLen := RTPHeaderLen + len(payload) + chacha20poly1305.Overhead + padTotal
 	out := allocWireBuf(dst, outLen)
