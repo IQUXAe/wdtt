@@ -6,6 +6,7 @@ import (
 	"net"
 	"os/exec"
 	"strings"
+	"sync"
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
@@ -90,8 +91,9 @@ func syncPeersToWG(wgDev wgDevice, desired []PeerConfig, applied map[string]Peer
 }
 
 type userspaceWGDevice struct {
-	dev  *device.Device
-	uapi net.Listener
+	dev    *device.Device
+	uapi   net.Listener
+	uapiWg *sync.WaitGroup
 }
 
 func (d *userspaceWGDevice) IpcSet(cfg string) error {
@@ -105,9 +107,12 @@ func (d *userspaceWGDevice) Close() {
 	if d.dev != nil {
 		d.dev.Close()
 	}
+	if d.uapiWg != nil {
+		d.uapiWg.Wait()
+	}
 }
 
-func startUserspaceUAPI(ifaceName string, dev *device.Device) net.Listener {
+func startUserspaceUAPI(ifaceName string, dev *device.Device, wg *sync.WaitGroup) net.Listener {
 	uapiFile, err := ipc.UAPIOpen(ifaceName)
 	if err != nil {
 		return nil
@@ -117,13 +122,19 @@ func startUserspaceUAPI(ifaceName string, dev *device.Device) net.Listener {
 		_ = uapiFile.Close()
 		return nil
 	}
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for {
 			c, acceptErr := uapi.Accept()
 			if acceptErr != nil {
 				return
 			}
-			go dev.IpcHandle(c)
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				dev.IpcHandle(conn)
+			}(c)
 		}
 	}()
 	return uapi
@@ -167,9 +178,10 @@ func startUserspaceWG(serverPrivateKey string, wgPort, wgMTU int) (wgDevice, err
 		dev.Close()
 		return nil, err
 	}
-	uapi := startUserspaceUAPI(ifaceName, dev)
+	uapiWg := &sync.WaitGroup{}
+	uapi := startUserspaceUAPI(ifaceName, dev, uapiWg)
 	log.Printf("[WG] Запущен на порту %d (MTU=%d)", wgPort, wgMTU)
-	return &userspaceWGDevice{dev: dev, uapi: uapi}, nil
+	return &userspaceWGDevice{dev: dev, uapi: uapi, uapiWg: uapiWg}, nil
 }
 
 func configureInterface(ifaceName string, wgMTU int) error {

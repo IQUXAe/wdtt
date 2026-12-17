@@ -50,6 +50,24 @@ func (c *opportunisticUDPConn) WriteTo(payload []byte, _ net.Addr) (int, error) 
 	)
 }
 
+func (c *opportunisticUDPConn) WriteOwnedTo(payload []byte, _ net.Addr) (int, error) {
+	select {
+	case <-c.doneCh:
+		c.listener.writer.putBuf(payload)
+		return 0, net.ErrClosed
+	case <-c.writeDeadline.Done():
+		c.listener.writer.putBuf(payload)
+		return 0, context.DeadlineExceeded
+	default:
+	}
+	return c.listener.writer.writeOwned(
+		payload,
+		c.remote,
+		c.doneCh,
+		c.writeDeadline.Done(),
+	)
+}
+
 func (c *opportunisticUDPConn) Close() error {
 	err := c.closeLocal()
 	c.listener.removeConn(c)

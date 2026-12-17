@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"net"
 	"runtime"
@@ -19,81 +18,6 @@ const (
 	wgRelayReadBatchSize  = 64
 	wgRelaySocketBufSize  = 4 * 1024 * 1024
 )
-
-// A WireGuard peer has one roaming UDP endpoint. A deviceWGRelay gives all
-// workers of one transport session a single stable source socket and multiplexes
-// the already-encrypted WireGuard datagrams around it.
-type deviceWGAttachment struct {
-	slot       uint32
-	attempt    uint64
-	retired    atomic.Bool
-	conn       net.PacketConn
-	queue      *proto.TransportQueue
-	downstream chan []byte
-}
-
-func (a *deviceWGAttachment) isRetired() bool {
-	return a.retired.Load()
-}
-
-func (a *deviceWGAttachment) queueDepth() int {
-	if a.queue != nil {
-		return len(a.queue.Items)
-	}
-	return len(a.downstream)
-}
-
-func (a *deviceWGAttachment) offerData(p []byte) bool {
-	if a.isRetired() {
-		return false
-	}
-	if a.queue != nil {
-		return a.queue.Offer(p)
-	}
-	select {
-	case a.downstream <- p:
-		return true
-	default:
-		return false
-	}
-}
-
-func (a *deviceWGAttachment) takeData(ctx context.Context) ([]byte, bool) {
-	if a.queue == nil {
-		select {
-		case p := <-a.downstream:
-			return p, true
-		case <-ctx.Done():
-			return nil, false
-		}
-	}
-	p, ok := a.queue.Take(ctx)
-	if ok {
-		a.queue.NoteDequeue(p)
-	}
-	return p.Data, ok
-}
-
-func (a *deviceWGAttachment) drainDownlink() {
-	if a.queue != nil {
-		for {
-			select {
-			case item := <-a.queue.Items:
-				proto.PutPacketBuf(item.Data)
-			default:
-				return
-			}
-		}
-	}
-	for {
-		select {
-		case pkt := <-a.downstream:
-			proto.PutPacketBuf(pkt)
-		default:
-			return
-		}
-	}
-}
 
 type deviceWGRelay struct {
 	lastOrderReportNs atomic.Int64
@@ -275,27 +199,45 @@ func (relay *deviceWGRelay) writeFrom(attachment *deviceWGAttachment, packet []b
 	return err
 }
 
-func (relay *deviceWGRelay) tryDispatchPass(pkt []byte, idx, nw, maxDepth int) bool {
+func (relay *deviceWGRelay) minAttachmentRTTLocked(maxTier proto.PathTier) int64 {
+	var minRTT int64
+	for _, candidate := range relay.order {
+		if _, attached := relay.attachments[candidate]; !attached || candidate.isRetired() {
+			continue
+		}
+		if proto.PathTier(candidate.tier.Load()) > maxTier {
+			continue
+		}
+		if rtt := candidate.rttNs.Load(); rtt > 0 && (minRTT == 0 || rtt < minRTT) {
+			minRTT = rtt
+		}
+	}
+	return minRTT
+}
+
+func (relay *deviceWGRelay) tryDispatchPass(
+	pkt []byte,
+	idx, nw, maxDepth int,
+	minRTTNs int64,
+	maxTier proto.PathTier,
+) bool {
 	for offset := 0; offset < nw; offset++ {
 		candidateIdx := (idx + offset) % nw
 		candidate := relay.order[candidateIdx]
 		if _, attached := relay.attachments[candidate]; !attached || candidate.isRetired() {
 			continue
 		}
+		if proto.PathTier(candidate.tier.Load()) > maxTier {
+			continue
+		}
 		if maxDepth > 0 && candidate.queueDepth() >= maxDepth {
 			continue
 		}
+		if minRTTNs > 0 && !proto.WithinFastRTT(candidate.rttNs.Load(), minRTTNs) {
+			continue
+		}
 		if candidate.offerData(pkt) {
-			if offset == 0 {
-				relay.rrCount++
-				if relay.rrCount >= multipathRelayChunk {
-					relay.rrIndex = (candidateIdx + 1) % nw
-					relay.rrCount = 0
-				}
-			} else {
-				relay.rrIndex = candidateIdx
-				relay.rrCount = 1
-			}
+			proto.AdvanceMultipathRR(&relay.rrIndex, &relay.rrCount, offset, candidateIdx, nw, proto.MultipathRelayChunk)
 			return true
 		}
 	}
@@ -315,11 +257,23 @@ func (relay *deviceWGRelay) dispatchPacket(packet []byte) {
 
 	nw := len(relay.order)
 	idx := relay.rrIndex % nw
-	// Prefer uncongested paths (< wgRelaySoftQueueLimit) before spilling over
-	// into deep queues, avoiding bufferbloat on slow/stalled TURN workers.
-	sent := relay.tryDispatchPass(pkt, idx, nw, wgRelaySoftQueueLimit)
+	minUDPRTT := relay.minAttachmentRTTLocked(proto.PathTierUDP)
+	minAnyRTT := relay.minAttachmentRTTLocked(proto.PathTierStream)
+
+	// Prefer low-RTT UDP paths first so slow or TCP-fallback TURN workers do
+	// not induce packet reordering inside the same WireGuard stream.
+	sent := relay.tryDispatchPass(pkt, idx, nw, wgRelaySoftQueueLimit, minUDPRTT, proto.PathTierUDP)
+	if !sent && minUDPRTT > 0 {
+		sent = relay.tryDispatchPass(pkt, idx, nw, wgRelaySoftQueueLimit, 0, proto.PathTierUDP)
+	}
 	if !sent {
-		sent = relay.tryDispatchPass(pkt, idx, nw, 0)
+		sent = relay.tryDispatchPass(pkt, idx, nw, wgRelaySoftQueueLimit, minAnyRTT, proto.PathTierStream)
+	}
+	if !sent && minAnyRTT > 0 {
+		sent = relay.tryDispatchPass(pkt, idx, nw, wgRelaySoftQueueLimit, 0, proto.PathTierStream)
+	}
+	if !sent {
+		sent = relay.tryDispatchPass(pkt, idx, nw, 0, 0, proto.PathTierStream)
 	}
 	if !sent {
 		relay.rrIndex = (idx + 1) % nw

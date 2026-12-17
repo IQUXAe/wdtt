@@ -23,21 +23,28 @@ const (
 	wgServerCIDR          = wgServerAddr + "/24"
 	defaultInternalWGPort = 56001
 	clientIdleTimeout     = 90 * time.Second
-	multipathRelayChunk   = 64
 )
 
-func main() {
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
-		case "--version", "-version":
-			fmt.Println(wdttServerVersion)
-			return
-		case "init", "add-peer", "del-peer", "list-peers":
-			if err := runServerSubcommand(os.Args[1], os.Args[2:], os.Stdout); err != nil {
-				log.Fatalf("[CLI] %v", err)
-			}
-			return
+func handleServerCLISubcommand() bool {
+	if len(os.Args) <= 1 {
+		return false
+	}
+	switch os.Args[1] {
+	case "--version", "-version":
+		fmt.Println(wdttServerVersion)
+		return true
+	case "init", "add-peer", "del-peer", "list-peers":
+		if err := runServerSubcommand(os.Args[1], os.Args[2:], os.Stdout); err != nil {
+			log.Fatalf("[CLI] %v", err)
 		}
+		return true
+	}
+	return false
+}
+
+func main() {
+	if handleServerCLISubcommand() {
+		return
 	}
 
 	configPath := flag.String("config", defaultConfigPath, "путь к config.json")
@@ -55,24 +62,8 @@ func main() {
 		return
 	}
 
-	cfg, err := loadServerConfig(*configPath)
-	if err != nil {
-		log.Fatalf("[CONFIG] Не удалось загрузить %s: %v", *configPath, err)
-	}
-	obfsKey, err := proto.ParseObfsKey(cfg.ObfsKey)
-	if err != nil {
-		log.Fatalf("[CONFIG] Некорректный obfs_key: %v", err)
-	}
+	cfg, obfsKey := mustLoadServerStartup(*configPath)
 	defer proto.ZeroBytes(obfsKey)
-
-	serverNetworkConfigDir = configDir
-	if cfg.ManageInput {
-		listenPort, err := parseListenPort(cfg.Listen)
-		if err != nil || listenPort == cfg.WGPort {
-			log.Fatal("[NAT] Некорректные UDP-порты firewall (listen и wg_port должны отличаться)")
-		}
-		serverNetworkInputPorts = [2]int{listenPort, cfg.WGPort}
-	}
 
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 	log.Println("══════════════════════════════════════════")
@@ -81,9 +72,31 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	setupSignalHandlers(cancel)
+	done := make(chan struct{})
+	defer close(done)
+	setupSignalHandlers(cancel, done, configDir)
 
 	runServer(ctx, *configPath, configDir, cfg, obfsKey)
+}
+
+func mustLoadServerStartup(configPath string) (*ServerConfig, []byte) {
+	cfg, err := loadServerConfig(configPath)
+	if err != nil {
+		log.Fatalf("[CONFIG] Не удалось загрузить %s: %v", configPath, err)
+	}
+	obfsKey, err := proto.ParseObfsKey(cfg.ObfsKey)
+	if err != nil {
+		log.Fatalf("[CONFIG] Некорректный obfs_key: %v", err)
+	}
+	serverNetworkConfigDir = filepath.Dir(configPath)
+	if cfg.ManageInput {
+		listenPort, err := parseListenPort(cfg.Listen)
+		if err != nil || listenPort == cfg.WGPort {
+			log.Fatal("[NAT] Некорректные UDP-порты firewall (listen и wg_port должны отличаться)")
+		}
+		serverNetworkInputPorts = [2]int{listenPort, cfg.WGPort}
+	}
+	return cfg, obfsKey
 }
 
 func runServer(ctx context.Context, configPath, configDir string, cfg *ServerConfig, obfsKey []byte) {
@@ -157,14 +170,26 @@ func runNetworkCleanup(configDir string) error {
 	return cleanupServerNetwork(configDir)
 }
 
-func setupSignalHandlers(cancel context.CancelFunc) {
+func setupSignalHandlers(cancel context.CancelFunc, done <-chan struct{}, configDir string) {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
-		<-sig
+		select {
+		case <-done:
+			signal.Stop(sig)
+			return
+		case <-sig:
+		}
 		cancel()
-		time.Sleep(30 * time.Second)
-		os.Exit(0)
+		select {
+		case <-done:
+			signal.Stop(sig)
+			return
+		case <-time.After(30 * time.Second):
+		}
+		signal.Stop(sig)
+		_ = runNetworkCleanup(configDir)
+		os.Exit(1)
 	}()
 }
 
@@ -178,6 +203,7 @@ func startReloadHandler(
 ) {
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
+	prevCfg := *initialCfg
 	go func() {
 		defer signal.Stop(hup)
 		for {
@@ -191,17 +217,25 @@ func startReloadHandler(
 				log.Printf("[RELOAD] Ошибка чтения %s: %v", configPath, err)
 				continue
 			}
-			if reloaded.Listen != initialCfg.Listen ||
-				reloaded.WGPort != initialCfg.WGPort ||
-				reloaded.ObfsKey != initialCfg.ObfsKey ||
-				reloaded.ServerPrivateKey != initialCfg.ServerPrivateKey {
-				log.Print("[RELOAD] Изменения listen/wg_port/ключей требуют перезапуска сервиса")
+			if configRequiresRestart(reloaded, &prevCfg) {
+				log.Print("[RELOAD] Изменения listen/wg_port/wg_mtu/wg_backend/manage_input/ключей требуют перезапуска сервиса")
 			}
+			prevCfg = *reloaded
 			mu.Lock()
 			*applied = syncPeersToWG(wgDev, reloaded.Peers, *applied)
 			mu.Unlock()
 		}
 	}()
+}
+
+func configRequiresRestart(next, prev *ServerConfig) bool {
+	return next.Listen != prev.Listen ||
+		next.WGPort != prev.WGPort ||
+		next.WGMTU != prev.WGMTU ||
+		next.WGBackend != prev.WGBackend ||
+		next.ManageInput != prev.ManageInput ||
+		next.ObfsKey != prev.ObfsKey ||
+		next.ServerPrivateKey != prev.ServerPrivateKey
 }
 
 func cleanupWGAndNetwork(wgDev wgDevice, configDir string) {

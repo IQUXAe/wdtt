@@ -278,8 +278,11 @@ func (l *opportunisticUDPListener) readLoopSingle() error {
 
 func (l *opportunisticUDPListener) dispatchMessage(remote net.Addr, payload []byte) {
 	conn, ok := l.connectionFor(remote, payload)
-	if ok {
-		_, _ = conn.buffer.Write(payload)
+	if !ok {
+		return
+	}
+	if _, err := conn.buffer.Write(payload); err != nil && !errors.Is(err, packetio.ErrFull) {
+		_ = conn.closeLocal()
 	}
 }
 

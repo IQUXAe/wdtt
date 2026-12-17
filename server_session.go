@@ -11,8 +11,13 @@ import (
 	"wdtt.local/proto"
 )
 
+type ownedPacketWriter interface {
+	WriteOwnedTo([]byte, net.Addr) (int, error)
+}
+
 type serverSessionSender struct {
 	conn      net.PacketConn
+	owned     ownedPacketWriter
 	remote    net.Addr
 	key       []byte
 	obfsCfg   *proto.ObfsConfig
@@ -23,8 +28,10 @@ type serverSessionSender struct {
 }
 
 func newServerSessionSender(conn net.PacketConn, remote net.Addr, key []byte) *serverSessionSender {
+	owned, _ := conn.(ownedPacketWriter)
 	return &serverSessionSender{
 		conn:      conn,
+		owned:     owned,
 		remote:    remote,
 		key:       key,
 		obfsCfg:   proto.NewObfsConfig(),
@@ -54,6 +61,20 @@ const readDeadlineRefreshInterval = 15 * time.Second
 func (s *serverSessionSender) sendData(wgPacket []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.owned != nil {
+		buf := proto.GetPacketBuf(proto.DefaultPacketBufSize)
+		wire, err := proto.MaskData(buf[:0], s.key, wgPacket, s.obfsCfg, s.obfsWrite)
+		if err != nil {
+			proto.PutPacketBuf(buf)
+			return err
+		}
+		if cap(wire) <= proto.MaxPoolPacketBufSize {
+			_, err = s.owned.WriteOwnedTo(wire, s.remote)
+			return err
+		}
+		_, err = s.conn.WriteTo(wire, s.remote)
+		return err
+	}
 	wire, err := proto.MaskData(s.buf[:0], s.key, wgPacket, s.obfsCfg, s.obfsWrite)
 	if err != nil {
 		return err
@@ -132,10 +153,18 @@ func handleConn(ctx context.Context, clientConn net.PacketConn, remoteAddr net.A
 
 func handleServerControlPacket(
 	sender *serverSessionSender,
+	attachment *deviceWGAttachment,
 	ctrl, initialHello []byte,
 	sessionID string,
 	worker proto.Worker,
 ) (keepRunning bool) {
+	if tier, rttNs, ok := proto.DecodePathFeedback(ctrl); ok {
+		attachment.tier.Store(uint32(tier))
+		if rttNs > 0 {
+			attachment.rttNs.Store(proto.SmoothRTTNs(attachment.rttNs.Load(), rttNs))
+		}
+		return true
+	}
 	switch {
 	case len(ctrl) == 1 && ctrl[0] == proto.KeepaliveByte:
 		return sender.sendControl([]byte{proto.KeepaliveByte}) == nil
@@ -186,7 +215,7 @@ func relayClientToWG(
 		raw := wireBuf[:nn]
 		if proto.IsControlPacket(raw) {
 			m, openErr := proto.OpenControl(obfsKey, raw, plainBuf)
-			if openErr == nil && !handleServerControlPacket(sender, plainBuf[:m], initialHello, sessionID, worker) {
+			if openErr == nil && !handleServerControlPacket(sender, attachment, plainBuf[:m], initialHello, sessionID, worker) {
 				return
 			}
 			continue

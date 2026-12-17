@@ -170,3 +170,45 @@ func TestDeviceWGRelaySpillsOverAtSoftQueueLimitBeforeBufferbloat(t *testing.T) 
 		t.Fatal("packet queued into congested path instead of spilling over at soft limit")
 	}
 }
+
+func TestDeviceWGRelayPrioritizesFastUDPAttachments(t *testing.T) {
+	listener, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	const sessionID = "test-tier-rtt-01234"
+	relay, slowTCP, err := acquireDeviceWGRelay(sessionID, listener.LocalAddr().String(), proto.Worker{Slot: 1, Attempt: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.release(slowTCP)
+	_, slowUDP, err := acquireDeviceWGRelay(sessionID, listener.LocalAddr().String(), proto.Worker{Slot: 2, Attempt: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.release(slowUDP)
+	_, fastUDP, err := acquireDeviceWGRelay(sessionID, listener.LocalAddr().String(), proto.Worker{Slot: 3, Attempt: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.release(fastUDP)
+
+	slowTCP.tier.Store(uint32(proto.PathTierStream))
+	slowTCP.rttNs.Store(int64(25 * time.Millisecond))
+	slowUDP.tier.Store(uint32(proto.PathTierUDP))
+	slowUDP.rttNs.Store(int64(80 * time.Millisecond))
+	fastUDP.tier.Store(uint32(proto.PathTierUDP))
+	fastUDP.rttNs.Store(int64(20 * time.Millisecond))
+
+	for i := 0; i < 8; i++ {
+		relay.dispatchPacket([]byte("fast-only"))
+	}
+	if len(slowTCP.downstream) != 0 || len(slowUDP.downstream) != 0 || len(fastUDP.downstream) != 8 {
+		t.Fatalf("tcp=%d slowUDP=%d fastUDP=%d, want 0/0/8", len(slowTCP.downstream), len(slowUDP.downstream), len(fastUDP.downstream))
+	}
+	for len(fastUDP.downstream) > 0 {
+		proto.PutPacketBuf(<-fastUDP.downstream)
+	}
+}

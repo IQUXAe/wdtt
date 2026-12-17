@@ -117,6 +117,9 @@ EOF
 
 tune_udp_buffers() {
   if [[ -d /etc/sysctl.d ]]; then
+    if command -v modprobe >/dev/null 2>&1; then
+      modprobe tcp_bbr 2>/dev/null || true
+    fi
     cat >"${SYSCTL_PATH}" <<'EOF'
 net.core.rmem_max=16777216
 net.core.wmem_max=16777216
@@ -125,6 +128,12 @@ net.core.wmem_default=1048576
 net.core.netdev_max_backlog=16384
 net.ipv4.tcp_mtu_probing=1
 EOF
+    if [[ -r /proc/sys/net/ipv4/tcp_available_congestion_control ]] && grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+      cat >>"${SYSCTL_PATH}" <<'EOF'
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+EOF
+    fi
     if command -v sysctl >/dev/null 2>&1; then
       sysctl -p "${SYSCTL_PATH}" >/dev/null 2>&1 || true
     fi

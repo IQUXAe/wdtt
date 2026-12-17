@@ -220,6 +220,21 @@ func (system serverNetwork) removeEmptyNetworkContainers(state *serverNetworkLea
 	if err != nil {
 		return err
 	}
+	if err := system.deleteEmptyNFTChains(state, objects); err != nil {
+		return err
+	}
+	for i, family := range []string{"ip", "inet"} {
+		if !state.CreatedNFT[i] {
+			continue
+		}
+		if err := system.deleteEmptyNFTTableIfUnused(family); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (system serverNetwork) deleteEmptyNFTChains(state *serverNetworkLease, objects []serverNFTObject) error {
 	for i, pair := range [][2]string{{"ip", "postrouting"}, {"inet", "forward"}, {"inet", "input"}, {"inet", "mss"}} {
 		if !state.CreatedNFT[i+2] {
 			continue
@@ -239,52 +254,50 @@ func (system serverNetwork) removeEmptyNetworkContainers(state *serverNetworkLea
 			}
 		}
 	}
-	for i, family := range []string{"ip", "inet"} {
-		if !state.CreatedNFT[i] {
-			continue
+	return nil
+}
+
+func (system serverNetwork) deleteEmptyNFTTableIfUnused(family string) error {
+	// Read the complete object list, including sets/maps unknown to the
+	// server's rule inspector. An administrator's set must preserve its table.
+	current, err := system.nftState()
+	if err != nil {
+		return err
+	}
+	present := false
+	for _, object := range current {
+		if t := object.Table; t != nil && t.Family == family && t.Name == "wdtt" {
+			present = true
 		}
-		// Read the complete object list, including sets/maps unknown to the
-		// server's rule inspector. An administrator's set must preserve its table.
-		current, err := system.nftState()
-		if err != nil {
-			return err
-		}
-		present := false
-		for _, object := range current {
-			if t := object.Table; t != nil && t.Family == family && t.Name == "wdtt" {
-				present = true
+	}
+	if !present {
+		return nil
+	}
+	raw, err := system.run("", "nft", "-j", "list", "table", family, "wdtt")
+	if err != nil {
+		return err
+	}
+	var table struct {
+		Objects []map[string]json.RawMessage `json:"nftables"`
+	}
+	if err := json.Unmarshal([]byte(raw), &table); err != nil {
+		return err
+	}
+	empty, count := true, 0
+	for _, object := range table.Objects {
+		for key := range object {
+			switch key {
+			case "metainfo":
+			case "table":
+				count++
+			default:
+				empty = false
 			}
 		}
-		if !present {
-			continue
-		}
-		raw, err := system.run("", "nft", "-j", "list", "table", family, "wdtt")
-		if err != nil {
+	}
+	if empty && count == 1 {
+		if _, err := system.run("", "nft", "delete", "table", family, "wdtt"); err != nil {
 			return err
-		}
-		var table struct {
-			Objects []map[string]json.RawMessage `json:"nftables"`
-		}
-		if err := json.Unmarshal([]byte(raw), &table); err != nil {
-			return err
-		}
-		empty := true
-		count := 0
-		for _, object := range table.Objects {
-			for key := range object {
-				switch key {
-				case "metainfo":
-				case "table":
-					count++
-				default:
-					empty = false
-				}
-			}
-		}
-		if empty && count == 1 {
-			if _, err := system.run("", "nft", "delete", "table", family, "wdtt"); err != nil {
-				return err
-			}
 		}
 	}
 	return nil

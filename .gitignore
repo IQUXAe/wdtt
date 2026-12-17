@@ -36,6 +36,7 @@ app/src/main/jniLibs/
 # ===== Server binary =====
 app/src/main/assets/server
 server
+/wdtt-server
 /wg-turn-client
 
 # ===== Keystore / Secrets =====

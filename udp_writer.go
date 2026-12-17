@@ -6,7 +6,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
 	"sync"
@@ -143,23 +142,48 @@ func (w *opportunisticUDPWriter) writeTo(
 	if err := opportunisticUDPWriteCanceledError(connectionClosed, writeDeadline); err != nil {
 		return 0, err
 	}
-
 	buf := w.getBuf(len(payload))
 	copy(buf, payload)
+	return w.enqueueOwned(buf, addr, connectionClosed, writeDeadline)
+}
+
+func (w *opportunisticUDPWriter) writeOwned(
+	buf []byte,
+	addr net.Addr,
+	connectionClosed <-chan struct{},
+	writeDeadline <-chan struct{},
+) (int, error) {
+	if w == nil || w.direct == nil || w.closed.Load() {
+		w.putBuf(buf)
+		return 0, net.ErrClosed
+	}
+	if err := opportunisticUDPWriteCanceledError(connectionClosed, writeDeadline); err != nil {
+		w.putBuf(buf)
+		return 0, err
+	}
+	return w.enqueueOwned(buf, addr, connectionClosed, writeDeadline)
+}
+
+func (w *opportunisticUDPWriter) enqueueOwned(
+	buf []byte,
+	addr net.Addr,
+	connectionClosed <-chan struct{},
+	writeDeadline <-chan struct{},
+) (int, error) {
 	item := udpWriteItem{buf: buf, addr: addr}
 
 	// Fast non-blocking enqueue avoids double-select overhead on the hot path.
 	select {
 	case w.queue <- item:
 		w.stats.observeQueueDepth(len(w.queue))
-		return len(payload), nil
+		return len(buf), nil
 	default:
 	}
 
 	select {
 	case w.queue <- item:
 		w.stats.observeQueueDepth(len(w.queue))
-		return len(payload), nil
+		return len(buf), nil
 	case <-w.closedCh:
 		w.putBuf(buf)
 		return 0, net.ErrClosed
@@ -288,31 +312,11 @@ func (w *opportunisticUDPWriter) writeBatch(
 	items []udpWriteItem,
 	messages []ipv4.Message,
 ) {
-	sent := 0
-	for sent < len(items) {
-		remaining := len(items) - sent
-		w.stats.batchCalls.Add(1)
-		n, err := w.batch.WriteBatch(messages[sent:], 0)
-		if n < 0 || n > remaining {
-			n = 0
-			err = errors.New("udp: invalid WriteBatch result")
-		}
-		if n > 0 {
-			w.stats.batchMessages.Add(uint64(n))
-			sent += n
-		}
-		if n < remaining {
-			w.stats.partialBatchWrites.Add(1)
-		}
-		if err != nil {
-			unsent := len(items) - sent
-			w.stats.writeErrors.Add(uint64(unsent))
-			return
-		}
-		if n == 0 {
-			unsent := len(items) - sent
-			w.stats.writeErrors.Add(uint64(unsent))
-			return
-		}
+	calls, sent, partial, err := proto.WriteIPv4Batch(w.batch, messages)
+	w.stats.batchCalls.Add(uint64(calls))
+	w.stats.batchMessages.Add(uint64(sent))
+	w.stats.partialBatchWrites.Add(uint64(partial))
+	if err != nil || sent < len(items) {
+		w.stats.writeErrors.Add(uint64(len(items) - sent))
 	}
 }
