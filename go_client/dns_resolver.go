@@ -8,6 +8,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -333,4 +334,28 @@ func waitForPeerUDPAddr(ctx context.Context, endpoint peerEndpoint) (*net.UDPAdd
 		log.Printf("PEER_DNS_READY|%s|%s", endpoint.Host, peer.IP.String())
 	}
 	return peer, nil
+}
+
+func newPeerAddressRefresher(endpoint peerEndpoint, initial *net.UDPAddr) func(context.Context) (*net.UDPAddr, error) {
+	if endpoint.Literal != nil {
+		return nil
+	}
+	lookups := peerDNSLookups()
+	var mu sync.Mutex
+	cached := initial
+	var lastLookup time.Time
+	return func(ctx context.Context) (*net.UDPAddr, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if cached != nil && time.Since(lastLookup) < 5*time.Second {
+			return cached, nil
+		}
+		lastLookup = time.Now()
+		resolved, err := resolvePeerUDPAddrOnceWithLookups(ctx, endpoint, lookups)
+		if err != nil {
+			return cached, err
+		}
+		cached = resolved
+		return resolved, nil
+	}
 }

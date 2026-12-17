@@ -22,7 +22,7 @@ import (
 
 const startupConfigPrefix = "START_CONFIG|"
 
-var clientVersion = "22"
+var clientVersion = "23"
 var sourceRevision = "development"
 
 func printRuntimeInfo() bool {
@@ -33,13 +33,16 @@ func printRuntimeInfo() bool {
 	return true
 }
 
-func outputWireGuardConfig(finalConf string) {
+func outputWireGuardConfig(finalConf string, writeFile bool) {
 	fmt.Println()
 	fmt.Println("╔══════════════ WireGuard Конфиг ══════════════╗")
 	for _, line := range strings.Split(finalConf, "\n") {
 		fmt.Printf("║ %-44s ║\n", line)
 	}
 	fmt.Println("╚══════════════════════════════════════════════╝")
+	if !writeFile {
+		return
+	}
 	if err := os.WriteFile("wg-turn.conf", []byte(finalConf+"\n"), 0600); err != nil {
 		log.Printf("[КОНФИГ] Ошибка сохранения: %v", err)
 	} else {
@@ -164,20 +167,7 @@ func newTransportSession() string {
 }
 
 func normalizeTransportSession(value string) string {
-	value = strings.TrimSpace(value)
-	if len(value) < 16 || len(value) > 64 {
-		return ""
-	}
-	for _, char := range value {
-		if (char >= 'a' && char <= 'z') ||
-			(char >= 'A' && char <= 'Z') ||
-			(char >= '0' && char <= '9') ||
-			char == '-' || char == '_' {
-			continue
-		}
-		return ""
-	}
-	return value
+	return proto.NormalizeSessionID(value)
 }
 
 type transportLifecycle struct {

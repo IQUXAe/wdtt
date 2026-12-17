@@ -1,8 +1,6 @@
 package main
 
 import (
-	"encoding/base64"
-	"encoding/hex"
 	"fmt"
 	"net"
 	"net/netip"
@@ -12,6 +10,7 @@ import (
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun/netstack"
+	"wdtt.local/proto"
 )
 
 const socksWireGuardDefaultMTU = 1280
@@ -28,14 +27,7 @@ type wgQuickConfig struct {
 }
 
 func wireGuardKeyToHex(value string) (string, error) {
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(value))
-	if err != nil {
-		return "", fmt.Errorf("base64: %w", err)
-	}
-	if len(raw) != 32 {
-		return "", fmt.Errorf("длина ключа %d вместо 32 байт", len(raw))
-	}
-	return hex.EncodeToString(raw), nil
+	return proto.WGKeyToHex(value)
 }
 
 func parseWgQuickConfig(rawConfig string) (*wgQuickConfig, error) {

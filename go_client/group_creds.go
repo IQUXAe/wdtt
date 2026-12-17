@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -237,6 +238,7 @@ type TurnParams struct {
 	TLSFrontSNI string
 	Masque      *warpMasqueManager
 	WrapKey     []byte
+	RefreshPeer func(context.Context) (*net.UDPAddr, error)
 }
 
 type Credentials struct {

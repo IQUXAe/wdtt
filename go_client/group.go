@@ -132,12 +132,6 @@ func WorkerGroup(
 			return
 		}
 	}
-
-	if tp.Auto != nil {
-		if err := configStartGate.wait(ctx, isFirstGroup); err != nil {
-			return
-		}
-	}
 	log.Printf("[ГРУППА #%d] Запрос гостевых реквизитов ВК Teams", groupID)
 
 	fetchCredentials := func() credentialFetchResult {

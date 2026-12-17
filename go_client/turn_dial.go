@@ -6,80 +6,12 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"strings"
-	"sync/atomic"
 	"time"
 
-	"github.com/pion/logging"
 	"github.com/pion/turn/v5"
 )
-
-// NullLoggerFactory подавляет логи pion.
-type NullLoggerFactory struct{}
-
-func (n *NullLoggerFactory) NewLogger(_ string) logging.LeveledLogger { return &NullLogger{} }
-
-type NullLogger struct{}
-
-func (n *NullLogger) Trace(_ string)                    {}
-func (n *NullLogger) Tracef(_ string, _ ...interface{}) {}
-func (n *NullLogger) Debug(_ string)                    {}
-func (n *NullLogger) Debugf(_ string, _ ...interface{}) {}
-func (n *NullLogger) Info(_ string)                     {}
-func (n *NullLogger) Infof(_ string, _ ...interface{})  {}
-func (n *NullLogger) Warn(_ string)                     {}
-func (n *NullLogger) Warnf(_ string, _ ...interface{})  {}
-func (n *NullLogger) Error(_ string)                    {}
-func (n *NullLogger) Errorf(_ string, _ ...interface{}) {}
-
-// connectedUDPConn adapts a connected UDP socket to net.PacketConn.
-type connectedUDPConn struct{ *net.UDPConn }
-
-func (c *connectedUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) { return c.Write(p) }
-
-// splitFirstWriteConn fragments the first STUN request so its magic cookie
-// crosses TCP segment boundaries. Some shallow DPI rules classify plain TURN
-// by looking only at the first segment. This wrapper is enabled exclusively by
-// stream-first connection modes; ordinary mode keeps the original writes.
-type splitFirstWriteConn struct {
-	net.Conn
-	splitAt int
-	delay   time.Duration
-	done    atomic.Bool
-}
-
-func writeFull(conn net.Conn, payload []byte) (int, error) {
-	total := 0
-	for len(payload) > 0 {
-		n, err := conn.Write(payload)
-		total += n
-		payload = payload[n:]
-		if err != nil {
-			return total, err
-		}
-		if n == 0 {
-			return total, io.ErrShortWrite
-		}
-	}
-	return total, nil
-}
-
-func (conn *splitFirstWriteConn) Write(payload []byte) (int, error) {
-	if !conn.done.CompareAndSwap(false, true) || len(payload) <= conn.splitAt {
-		return conn.Conn.Write(payload)
-	}
-	first, err := writeFull(conn.Conn, payload[:conn.splitAt])
-	if err != nil {
-		return first, err
-	}
-	if conn.delay > 0 {
-		time.Sleep(conn.delay)
-	}
-	second, err := writeFull(conn.Conn, payload[conn.splitAt:])
-	return first + second, err
-}
 
 func normalizeTURNFrontSNI(value string) (string, error) {
 	host := strings.ToLower(strings.TrimSpace(value))
@@ -187,7 +119,7 @@ func openTURNAllocation(
 		c := raw.(*net.UDPConn)
 		_ = c.SetReadBuffer(socketBufSize)
 		_ = c.SetWriteBuffer(socketBufSize)
-		turnConn = &connectedUDPConn{c}
+		turnConn = newConnectedUDPConn(c)
 	case turnTransportTCP:
 		dialCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()

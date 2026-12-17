@@ -6,6 +6,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"wdtt.local/proto"
 )
 
 func wireGuardTestPacket(messageType uint32, size int) []byte {
@@ -297,14 +299,14 @@ func TestDispatcherLocalUDPBatchRoundTrip(t *testing.T) {
 		select {
 		case pkt := <-slot.SendCh:
 			seenUp[pkt[16]] = true
-			putPktBuf(pkt)
+			proto.PutPacketBuf(pkt)
 		case <-deadline:
 			t.Fatalf("received %d/%d uplink packets", len(seenUp), burstCount)
 		}
 	}
 
 	for i := 0; i < burstCount; i++ {
-		pkt := getPktBuf(64)
+		pkt := proto.GetPacketBuf(64)
 		binary.LittleEndian.PutUint32(pkt[:4], 4)
 		pkt[16] = byte(i + 100)
 		disp.ReturnCh <- pkt
@@ -322,5 +324,42 @@ func TestDispatcherLocalUDPBatchRoundTrip(t *testing.T) {
 			t.Fatalf("unexpected downlink packet len %d", n)
 		}
 		seenDown[buf[16]] = true
+	}
+}
+
+func TestDispatcherPrefersFastUncongestedWorkerOverSlowAndFull(t *testing.T) {
+	d := &Dispatcher{}
+	slow := &WorkerSlot{ID: 1, SendCh: make(chan []byte, workerSendBuf)}
+	fast := &WorkerSlot{ID: 2, SendCh: make(chan []byte, workerSendBuf)}
+	slow.LastRTTNs.Store(int64(250 * time.Millisecond))
+	fast.LastRTTNs.Store(int64(20 * time.Millisecond))
+
+	workers := []*WorkerSlot{slow, fast}
+	d.workers.Store(&workers)
+
+	for i := 0; i < 16; i++ {
+		pkt := proto.GetPacketBuf(64)
+		d.dispatchPacket(pkt)
+	}
+	if len(slow.SendCh) != 0 || len(fast.SendCh) != 16 {
+		t.Fatalf("slow=%d fast=%d, want 0 and 16", len(slow.SendCh), len(fast.SendCh))
+	}
+	for len(fast.SendCh) > 0 {
+		proto.PutPacketBuf(<-fast.SendCh)
+	}
+
+	// Now make both workers equally fast, but fill slow worker up to soft limit.
+	slow.LastRTTNs.Store(int64(20 * time.Millisecond))
+	for i := 0; i < workerSoftQueueLimit; i++ {
+		slow.SendCh <- proto.GetPacketBuf(64)
+	}
+	d.rrIndex = 0
+	d.dispatchPacket(proto.GetPacketBuf(64))
+	if len(fast.SendCh) != 1 {
+		t.Fatalf("expected packet to spill to uncongested fast worker, fast=%d", len(fast.SendCh))
+	}
+	proto.PutPacketBuf(<-fast.SendCh)
+	for len(slow.SendCh) > 0 {
+		proto.PutPacketBuf(<-slow.SendCh)
 	}
 }

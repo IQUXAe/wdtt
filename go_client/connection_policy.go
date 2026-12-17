@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -189,33 +188,6 @@ func (a *connectionPolicy) command(command string) {
 	a.notifyLocked()
 }
 
-type connectionLease struct {
-	a           *connectionPolicy
-	path        connectionPath
-	epoch       uint64
-	ready       bool
-	cancel      context.CancelFunc
-	interrupted bool
-	finished    bool
-	stage       string
-	started     time.Time
-}
-
-func (l *connectionLease) bind(cancel context.CancelFunc) {
-	l.a.mu.Lock()
-	defer l.a.mu.Unlock()
-	l.cancel = cancel
-	if l.interrupted {
-		cancel()
-	}
-}
-
-func (l *connectionLease) setStage(stage string) {
-	l.a.mu.Lock()
-	defer l.a.mu.Unlock()
-	l.stage = stage
-}
-
 func (a *connectionPolicy) acquire(ctx context.Context, paths []connectionPath) (*connectionLease, error) {
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("нет разрешённых путей подключения")
@@ -224,182 +196,105 @@ func (a *connectionPolicy) acquire(ctx context.Context, paths []connectionPath) 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		a.mu.Lock()
-		now := time.Now()
-		a.resumeAttemptsLocked(now)
-		index := -1
-		for i, p := range paths {
-			if !a.pathAllowed(p, now) || now.Before(a.excluded[p.key()]) {
-				continue
-			}
-			if index < 0 {
-				index = i
-			}
-			if p.kind() == a.preferred {
-				index = i
-				break
-			}
+		lease, wakeAt, changed := a.tryAcquireLease(paths)
+		if lease != nil {
+			log.Printf("[CONNECTION] TRY %s", lease.path.kind())
+			return lease, nil
 		}
-		// A new transport gets one discovery probe; once confirmed on this network,
-		// allow up to connectionVerifiedStartLimit parallel probes.
-		limit := 1
-		if index >= 0 && a.readyKinds[paths[index].kind()] > 0 {
-			limit = connectionVerifiedStartLimit
-		}
-		if !a.blocked && !a.sleeping && a.failures >= connectionAttemptBudget &&
-			a.active == 0 && a.pending == 0 && !a.paused {
-			a.paused = true
-			a.pausedUntil = now.Add(connectionAttemptPause)
-			log.Printf("[CONNECTION] PAUSED %d %d", a.epoch, int(connectionAttemptPause/time.Second))
-		}
-		if !a.blocked && !a.sleeping && !a.paused && a.pending < limit && !now.Before(a.next) {
-			if index >= 0 {
-				a.pending++
-				a.next = now.Add(connectionStartSpacing)
-				lease := &connectionLease{a: a, path: paths[index], epoch: a.epoch, stage: "turn", started: now}
-				a.probes[lease] = struct{}{}
-				a.mu.Unlock()
-				log.Printf("[CONNECTION] TRY %s", lease.path.kind())
-				return lease, nil
-			}
-		}
-		var wakeAt time.Time
-		if !a.blocked && !a.sleeping && a.paused {
-			wakeAt = a.pausedUntil
-		} else if !a.blocked && !a.sleeping && a.pending < limit {
-			if now.Before(a.next) {
-				wakeAt = a.next
-			} else {
-				for _, path := range paths {
-					if a.noUDP && (path.kind() == "udp" || path.kind() == "h3") {
-						continue
-					}
-					expiry := a.excluded[path.key()]
-					if (path.kind() == "udp" || path.kind() == "h3") && a.udpRetryAfter.After(expiry) {
-						expiry = a.udpRetryAfter
-					}
-					if wakeAt.IsZero() || expiry.Before(wakeAt) {
-						wakeAt = expiry
-					}
-				}
-			}
-		}
-		if !a.startupUntil.IsZero() && (wakeAt.IsZero() || a.startupUntil.Before(wakeAt)) {
-			wakeAt = a.startupUntil
-		}
-		changed := a.changed
-		a.mu.Unlock()
-		var timer *time.Timer
-		var tick <-chan time.Time
-		if !wakeAt.IsZero() {
-			timer = time.NewTimer(time.Until(wakeAt))
-			tick = timer.C
-		}
-		select {
-		case <-ctx.Done():
-			if timer != nil {
-				timer.Stop()
-			}
-			return nil, ctx.Err()
-		case <-changed:
-			if timer != nil {
-				timer.Stop()
-			}
-		case <-tick:
+		if err := waitPolicySignal(ctx, wakeAt, changed); err != nil {
+			return nil, err
 		}
 	}
 }
 
-func (l *connectionLease) accept() bool {
-	a := l.a
+func (a *connectionPolicy) tryAcquireLease(paths []connectionPath) (*connectionLease, time.Time, <-chan struct{}) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.resumeAttemptsLocked(time.Now())
-	if l.interrupted || l.ready || l.finished || l.epoch != a.epoch {
-		return false
+	now := time.Now()
+	a.resumeAttemptsLocked(now)
+	index := a.selectPathIndexLocked(paths, now)
+	limit := 1
+	if index >= 0 && a.readyKinds[paths[index].kind()] > 0 {
+		limit = connectionVerifiedStartLimit
 	}
-	delete(a.probes, l)
-	l.ready = true
-	a.pending--
-	a.active++
-	if l.epoch == a.epoch {
-		a.readyPaths[l.path.key()]++
-		a.readyKinds[l.path.kind()]++
-		if a.readyKinds["udp"] > 0 {
-			a.preferred = "udp"
+	if !a.blocked && !a.sleeping && a.failures >= connectionAttemptBudget &&
+		a.active == 0 && a.pending == 0 && !a.paused {
+		a.paused = true
+		a.pausedUntil = now.Add(connectionAttemptPause)
+		log.Printf("[CONNECTION] PAUSED %d %d", a.epoch, int(connectionAttemptPause/time.Second))
+	}
+	if !a.blocked && !a.sleeping && !a.paused && a.pending < limit && !now.Before(a.next) && index >= 0 {
+		a.pending++
+		a.next = now.Add(connectionStartSpacing)
+		lease := &connectionLease{a: a, path: paths[index], epoch: a.epoch, stage: "turn", started: now}
+		a.probes[lease] = struct{}{}
+		return lease, time.Time{}, nil
+	}
+	return nil, a.nextAcquireWakeLocked(paths, now, limit), a.changed
+}
+
+func (a *connectionPolicy) selectPathIndexLocked(paths []connectionPath, now time.Time) int {
+	index := -1
+	for i, p := range paths {
+		if !a.pathAllowed(p, now) || now.Before(a.excluded[p.key()]) {
+			continue
+		}
+		if index < 0 {
+			index = i
+		}
+		if p.kind() == a.preferred {
+			return i
+		}
+	}
+	return index
+}
+
+func (a *connectionPolicy) nextAcquireWakeLocked(paths []connectionPath, now time.Time, limit int) time.Time {
+	var wakeAt time.Time
+	if !a.blocked && !a.sleeping && a.paused {
+		wakeAt = a.pausedUntil
+	} else if !a.blocked && !a.sleeping && a.pending < limit {
+		if now.Before(a.next) {
+			wakeAt = a.next
 		} else {
-			a.preferred = l.path.kind()
+			for _, path := range paths {
+				if a.noUDP && (path.kind() == "udp" || path.kind() == "h3") {
+					continue
+				}
+				expiry := a.excluded[path.key()]
+				if (path.kind() == "udp" || path.kind() == "h3") && a.udpRetryAfter.After(expiry) {
+					expiry = a.udpRetryAfter
+				}
+				if wakeAt.IsZero() || expiry.Before(wakeAt) {
+					wakeAt = expiry
+				}
+			}
 		}
-		if l.path.kind() == "udp" {
-			a.udpRetryAfter = time.Time{}
-		}
-		l.stage = "active"
-		a.failures = 0
-		a.paused = false
-		a.pausedUntil = time.Time{}
-		if next := time.Now().Add(connectionStartSpacing); a.next.After(next) {
-			a.next = next
-		}
-		delete(a.excluded, l.path.key())
-		log.Printf("[CONNECTION] READY %d %s", a.epoch, l.path.kind())
 	}
-	a.notifyLocked()
-	return true
+	if !a.startupUntil.IsZero() && (wakeAt.IsZero() || a.startupUntil.Before(wakeAt)) {
+		wakeAt = a.startupUntil
+	}
+	return wakeAt
 }
 
-func (l *connectionLease) finish(err error, cancelled bool) {
-	a := l.a
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if l.finished {
-		return
+func waitPolicySignal(ctx context.Context, wakeAt time.Time, changed <-chan struct{}) error {
+	var timer *time.Timer
+	var tick <-chan time.Time
+	if !wakeAt.IsZero() {
+		timer = time.NewTimer(time.Until(wakeAt))
+		tick = timer.C
 	}
-	l.finished = true
-	delete(a.probes, l)
-	if l.ready {
-		a.active--
-		if l.epoch == a.epoch {
-			a.readyPaths[l.path.key()]--
-			a.readyKinds[l.path.kind()]--
-			if a.readyKinds[a.preferred] == 0 {
-				for _, kind := range []string{"udp", "tls", "tls-front", "tcp", "h2", "h3"} {
-					if a.readyKinds[kind] > 0 {
-						a.preferred = kind
-						break
-					}
-				}
-			}
+	select {
+	case <-ctx.Done():
+		if timer != nil {
+			timer.Stop()
 		}
-	} else {
-		a.pending--
+		return ctx.Err()
+	case <-changed:
+		if timer != nil {
+			timer.Stop()
+		}
+	case <-tick:
 	}
-	if l.epoch == a.epoch && !cancelled && !l.interrupted && !a.sleeping && !a.blocked {
-		if errors.Is(err, errWorkerWakeReauthentication) {
-			a.notifyLocked()
-			return
-		}
-		log.Printf("[CONNECTION] FAILED %d %s %s %s %d", a.epoch, l.path.kind(), l.stage, connectionFailureReason(err), time.Since(l.started).Milliseconds())
-		if connectionPathFailure(err) {
-			if l.path.kind() == "udp" || l.path.kind() == "h3" {
-				if a.readyKinds["udp"]+a.readyKinds["h3"] == 0 {
-					log.Printf("[CONNECTION] UDP_RETRY %d", a.epoch)
-				} else {
-					log.Printf("[CONNECTION] UDP_PARTIAL %d", a.epoch)
-				}
-			}
-			if !l.ready {
-				a.failures++
-			}
-			if a.readyPaths[l.path.key()] == 0 {
-				a.excluded[l.path.key()] = time.Now().Add(90 * time.Second)
-			}
-			if !l.ready && a.failures >= connectionAttemptBudget {
-				a.next = time.Now().Add(90 * time.Second)
-			}
-		} else if !l.ready {
-			a.failures++
-			a.next = time.Now().Add(20 * time.Second)
-		}
-	}
-	a.notifyLocked()
+	return nil
 }

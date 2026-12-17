@@ -73,11 +73,15 @@ func (server *httpConnectServer) serveClient(ctx context.Context, client net.Con
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return err
 	}
-	buffered, err := reader.Peek(reader.Buffered())
-	if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+	if buffered, err := reader.Peek(reader.Buffered()); err != nil && !errors.Is(err, bufio.ErrBufferFull) {
 		return err
+	} else if len(buffered) > 0 {
+		client = &bufferedProxyConn{
+			Conn:   client,
+			reader: io.MultiReader(bytes.NewReader(append([]byte(nil), buffered...)), client),
+		}
 	}
-	return relayHTTPConnect(client, upstream, append([]byte(nil), buffered...))
+	return relayBidirectional(client, upstream)
 }
 
 func (server *httpConnectServer) resolveTarget(ctx context.Context, authority string) (string, error) {
@@ -120,30 +124,6 @@ func writeHTTPProxyResponse(writer io.Writer, status int, message string) error 
 		body,
 	)
 	return err
-}
-
-func relayHTTPConnect(client, upstream net.Conn, buffered []byte) error {
-	errorsCh := make(chan error, 2)
-	go func() {
-		_, err := io.Copy(upstream, io.MultiReader(bytes.NewReader(buffered), client))
-		if closer, ok := upstream.(interface{ CloseWrite() error }); ok {
-			_ = closer.CloseWrite()
-		}
-		errorsCh <- err
-	}()
-	go func() {
-		_, err := io.Copy(client, upstream)
-		if closer, ok := client.(interface{ CloseWrite() error }); ok {
-			_ = closer.CloseWrite()
-		}
-		errorsCh <- err
-	}()
-	first := <-errorsCh
-	second := <-errorsCh
-	if first != nil && !errors.Is(first, net.ErrClosed) {
-		return first
-	}
-	return second
 }
 
 type boundedHeaderReader struct {
