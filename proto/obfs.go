@@ -73,7 +73,9 @@ type ObfsConfig struct {
 // NewObfsConfig creates a config with a random SSRC and OPUS PT=111 defaults.
 func NewObfsConfig() *ObfsConfig {
 	var buf [4]byte
-	_, _ = rand.Read(buf[:])
+	if _, err := rand.Read(buf[:]); err != nil {
+		binary.BigEndian.PutUint32(buf[:], mathrand.Uint32())
+	}
 	return &ObfsConfig{
 		SSRC:        binary.BigEndian.Uint32(buf[:]),
 		PayloadType: RTPPayloadType,
@@ -91,7 +93,11 @@ type ObfsState struct {
 // NewObfsState creates a send state with random initial sequence and timestamp.
 func NewObfsState() *ObfsState {
 	var buf [6]byte
-	_, _ = rand.Read(buf[:])
+	if _, err := rand.Read(buf[:]); err != nil {
+		var fallback [8]byte
+		binary.BigEndian.PutUint64(fallback[:], mathrand.Uint64()) // fallback entropy only if OS CSPRNG fails
+		copy(buf[:], fallback[:])
+	}
 	return &ObfsState{
 		initSeq: binary.BigEndian.Uint16(buf[0:2]),
 		initTs:  binary.BigEndian.Uint32(buf[2:6]),
