@@ -21,9 +21,9 @@ func TestGenerateAndDeriveWireGuardKeyPair(t *testing.T) {
 	if derived != pub {
 		t.Fatalf("derived pub = %q, want %q", derived, pub)
 	}
-	hexKey, err := b64ToHex(pub)
+	hexKey, err := proto.WGKeyToHex(pub)
 	if err != nil || len(hexKey) != 64 {
-		t.Fatalf("b64ToHex failed: len=%d err=%v", len(hexKey), err)
+		t.Fatalf("WGKeyToHex failed: len=%d err=%v", len(hexKey), err)
 	}
 }
 

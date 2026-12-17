@@ -14,14 +14,15 @@ Usage:
       --host <domain-or-ip>   Public domain or IPv4 for client links (auto-detected if omitted)
       --port <port>           Server UDP listen port (default: 56000)
       --wg-port <port>        Internal WireGuard UDP port (default: 56001)
+      --wg-mtu <num>          Server WireGuard interface MTU (default: 1360)
       --wg-backend <mode>     auto | kernel | userspace (default: auto)
       --manage-input          Restrict firewall UDP input rules to WDTT ports
       --peer <name>           Initial peer name (default: default)
       --dns <ip>              Default DNS in initial client link (default: 1.1.1.1)
-      --mtu <num>             Default MTU in initial client link (default: 1280)
+      --mtu <num>             Default MTU in initial client link (default: 1360)
       --bin <path>            Use prebuilt wdtt-server binary instead of building with Go
 
-  sudo ./deploy.sh add-peer <name> [--host <domain-or-ip>] [--port <port>] [--dns 1.1.1.1] [--mtu 1280]
+  sudo ./deploy.sh add-peer <name> [--host <domain-or-ip>] [--port <port>] [--dns 1.1.1.1] [--mtu 1360]
   sudo ./deploy.sh del-peer <name>
   sudo ./deploy.sh list-peers
   sudo ./deploy.sh update [--bin /path/to/wdtt-server]
@@ -121,6 +122,8 @@ net.core.rmem_max=16777216
 net.core.wmem_max=16777216
 net.core.rmem_default=1048576
 net.core.wmem_default=1048576
+net.core.netdev_max_backlog=16384
+net.ipv4.tcp_mtu_probing=1
 EOF
     if command -v sysctl >/dev/null 2>&1; then
       sysctl -p "${SYSCTL_PATH}" >/dev/null 2>&1 || true
@@ -129,14 +132,15 @@ EOF
 }
 
 cmd_install() {
-  local host="" port="56000" wg_port="56001" wg_backend="auto"
-  local manage_input="false" peer="default" dns="1.1.1.1" mtu="1280" src_bin=""
+  local host="" port="56000" wg_port="56001" wg_mtu="1360" wg_backend="auto"
+  local manage_input="false" peer="default" dns="1.1.1.1" mtu="1360" src_bin=""
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --host) host="${2:?missing --host}"; shift 2 ;;
       --port) port="${2:?missing --port}"; shift 2 ;;
       --wg-port) wg_port="${2:?missing --wg-port}"; shift 2 ;;
+      --wg-mtu) wg_mtu="${2:?missing --wg-mtu}"; shift 2 ;;
       --wg-backend) wg_backend="${2:?missing --wg-backend}"; shift 2 ;;
       --manage-input) manage_input="true"; shift ;;
       --peer) peer="${2:?missing --peer}"; shift 2 ;;
@@ -165,6 +169,7 @@ cmd_install() {
       -config "${CONFIG_PATH}" \
       -listen "0.0.0.0:${port}" \
       -wg-port "${wg_port}" \
+      -wg-mtu "${wg_mtu}" \
       -wg-backend "${wg_backend}" \
       -manage-input="${manage_input}" \
       -host "${host}" \
@@ -193,12 +198,12 @@ cmd_install() {
 cmd_add_peer() {
   local name="${1:-}"
   if [[ -z "${name}" || "${name}" == --* ]]; then
-    echo "Usage: sudo ./deploy.sh add-peer <name> [--host <domain-or-ip>] [--port <port>] [--dns 1.1.1.1] [--mtu 1280]" >&2
+    echo "Usage: sudo ./deploy.sh add-peer <name> [--host <domain-or-ip>] [--port <port>] [--dns 1.1.1.1] [--mtu 1360]" >&2
     exit 1
   fi
   shift
 
-  local host="" port="0" dns="1.1.1.1" mtu="1280"
+  local host="" port="0" dns="1.1.1.1" mtu="1360"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --host) host="${2:?missing --host}"; shift 2 ;;

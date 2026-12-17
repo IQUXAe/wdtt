@@ -83,6 +83,10 @@ func main() {
 	defer cancel()
 	setupSignalHandlers(cancel)
 
+	runServer(ctx, *configPath, configDir, cfg, obfsKey)
+}
+
+func runServer(ctx context.Context, configPath, configDir string, cfg *ServerConfig, obfsKey []byte) {
 	unlockConfig, err := lockConfigDir(configDir)
 	if err != nil {
 		log.Fatalf("[CONFIG] Безопасный запуск остановлен: %v", err)
@@ -93,7 +97,7 @@ func main() {
 		log.Fatalf("[NAT] Прежняя сеть требует безопасного восстановления: %v", err)
 	}
 
-	wgDev, err := startWGBackend(cfg.WGBackend, cfg.ServerPrivateKey, cfg.WGPort, configDir)
+	wgDev, err := startWGBackend(cfg.WGBackend, cfg.ServerPrivateKey, cfg.WGPort, cfg.WGMTU, configDir)
 	if err != nil {
 		log.Fatalf("[WG] Запуск: %v", err)
 	}
@@ -101,8 +105,7 @@ func main() {
 
 	var wgReloadMu sync.Mutex
 	appliedPeers := syncPeersToWG(wgDev, cfg.Peers, nil)
-	startReloadHandler(ctx, *configPath, cfg, wgDev, &wgReloadMu, &appliedPeers)
-
+	startReloadHandler(ctx, configPath, cfg, wgDev, &wgReloadMu, &appliedPeers)
 	go statsLoop(ctx)
 
 	addr, err := net.ResolveUDPAddr("udp", cfg.Listen)
@@ -116,9 +119,12 @@ func main() {
 	context.AfterFunc(ctx, func() { _ = listener.Close() })
 
 	wgEndpoint := fmt.Sprintf("127.0.0.1:%d", cfg.WGPort)
-	log.Printf("   UDP: %s | WG: %s | NAT: %s | Peers: %d", cfg.Listen, wgEndpoint, natType, len(cfg.Peers))
+	log.Printf("   UDP: %s | WG: %s (MTU=%d) | NAT: %s | Peers: %d", cfg.Listen, wgEndpoint, cfg.WGMTU, natType, len(cfg.Peers))
 	log.Println("[SERVER] Готов")
+	acceptClientLoop(ctx, listener, wgEndpoint, obfsKey)
+}
 
+func acceptClientLoop(ctx context.Context, listener *opportunisticUDPListener, wgEndpoint string, obfsKey []byte) {
 	var wg sync.WaitGroup
 	for {
 		pc, remoteAddr, err := listener.Accept()

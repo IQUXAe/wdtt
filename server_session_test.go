@@ -196,3 +196,74 @@ func TestHandleConnDropsWrongKeySilently(t *testing.T) {
 		t.Fatal("server replied to wrong key (expected silent drop)")
 	}
 }
+
+func TestHandleConnRetiresWhenNewerHelloArrivesOnSameAddr(t *testing.T) {
+	wgMock, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wgMock.Close()
+
+	listener, err := listenOpportunisticUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, opportunisticUDPListenConfig{
+		AcceptFilter: proto.IsControlPacket,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	cliConn, err := net.DialUDP("udp", nil, listener.Addr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliConn.Close()
+
+	obfsKey := testSessionKey(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go acceptClientLoop(ctx, listener, wgMock.LocalAddr().String(), obfsKey)
+
+	cfg := proto.NewObfsConfig()
+	state := proto.NewObfsState()
+	const sid = "session_reconnect_012345"
+
+	sendHello := func(attempt uint64) {
+		hello, hErr := proto.FormatHello(sid, proto.Worker{Slot: 1, Attempt: attempt})
+		if hErr != nil {
+			t.Fatal(hErr)
+		}
+		wire, sErr := proto.SealControl(nil, obfsKey, hello, cfg, state)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		if _, wErr := cliConn.Write(wire); wErr != nil {
+			t.Fatal(wErr)
+		}
+	}
+
+	readOK := func() {
+		t.Helper()
+		buf := make([]byte, 2048)
+		out := make([]byte, 2048)
+		_ = cliConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, rErr := cliConn.Read(buf)
+		if rErr != nil {
+			t.Fatalf("read hello OK: %v", rErr)
+		}
+		m, oErr := proto.OpenControl(obfsKey, buf[:n], out)
+		if oErr != nil || !bytes.Equal(out[:m], proto.HelloReplyOK) {
+			t.Fatalf("unexpected hello reply: err=%v got=%q", oErr, out[:m])
+		}
+	}
+
+	sendHello(1)
+	readOK()
+
+	// Send newer hello attempt from the exact same client UDP address.
+	// Old handleConn retires on the first packet; the retry immediately re-attaches.
+	sendHello(2)
+	time.Sleep(30 * time.Millisecond)
+	sendHello(2)
+	readOK()
+}

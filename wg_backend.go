@@ -1,8 +1,6 @@
 package main
 
 import (
-	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -11,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"wdtt.local/proto"
 )
 
 type wgDevice interface {
@@ -42,8 +42,7 @@ func (d *kernelWGDevice) IpcSet(configuration string) error {
 
 	values := make(map[string]string)
 	for _, line := range strings.Split(configuration, "\n") {
-		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
-		if ok {
+		if key, value, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
 			values[key] = value
 		}
 	}
@@ -51,7 +50,7 @@ func (d *kernelWGDevice) IpcSet(configuration string) error {
 	if publicHex == "" {
 		return errors.New("kernel WireGuard peer update has no public key")
 	}
-	publicKey, err := wireGuardHexToBase64(publicHex)
+	publicKey, err := proto.WGHexToBase64(publicHex)
 	if err != nil {
 		return fmt.Errorf("kernel WireGuard public key: %w", err)
 	}
@@ -69,33 +68,52 @@ func (d *kernelWGDevice) IpcSet(configuration string) error {
 	return nil
 }
 
-func wireGuardHexToBase64(value string) (string, error) {
-	raw, err := hex.DecodeString(value)
+func writeTempWGKeyFile(configDir, serverPrivateKey string) (string, error) {
+	runtimeDir := filepath.Join(configDir, ".runtime")
+	if err := os.MkdirAll(runtimeDir, 0700); err != nil {
+		return "", fmt.Errorf("create WireGuard runtime directory: %w", err)
+	}
+	keyFile, err := os.CreateTemp(runtimeDir, "wg-private-*")
 	if err != nil {
+		return "", fmt.Errorf("create WireGuard key file: %w", err)
+	}
+	keyPath := keyFile.Name()
+	if err := keyFile.Chmod(0600); err != nil {
+		_ = keyFile.Close()
+		_ = os.Remove(keyPath)
 		return "", err
 	}
-	if len(raw) != 32 {
-		return "", fmt.Errorf("key length %d != 32", len(raw))
+	if _, err := keyFile.WriteString(serverPrivateKey + "\n"); err != nil {
+		_ = keyFile.Close()
+		_ = os.Remove(keyPath)
+		return "", err
 	}
-	return base64.StdEncoding.EncodeToString(raw), nil
+	if err := keyFile.Close(); err != nil {
+		_ = os.Remove(keyPath)
+		return "", err
+	}
+	return keyPath, nil
 }
 
-func startKernelWG(serverPrivateKey string, wgPort int, configDir string) (wgDevice, error) {
+func startKernelWG(serverPrivateKey string, wgPort, wgMTU int, configDir string) (wgDevice, error) {
 	if !commandExists("wg") || !commandExists("ip") {
 		return nil, errors.New("commands ip/wg are not installed")
 	}
 	if err := ensureServerInterfaceAvailable(); err != nil {
 		return nil, err
 	}
+	if wgMTU < proto.MinMTU || wgMTU > proto.MaxMTU {
+		wgMTU = defaultWGMTU
+	}
 	if output, err := runCmd("ip", "link", "add", wgIfaceName, "type", "wireguard"); err != nil {
 		return nil, fmt.Errorf("kernel WireGuard unavailable: %s", output)
 	}
-	dev := &kernelWGDevice{iface: wgIfaceName}
 	created, err := net.InterfaceByName(wgIfaceName)
 	if err != nil {
+		_, _ = runCmd("ip", "link", "del", wgIfaceName)
 		return nil, err
 	}
-	dev.index = created.Index
+	dev := &kernelWGDevice{iface: wgIfaceName, index: created.Index}
 	ok := false
 	defer func() {
 		if !ok {
@@ -103,35 +121,16 @@ func startKernelWG(serverPrivateKey string, wgPort int, configDir string) (wgDev
 		}
 	}()
 
-	runtimeDir := filepath.Join(configDir, ".runtime")
-	if err := os.MkdirAll(runtimeDir, 0700); err != nil {
-		return nil, fmt.Errorf("create WireGuard runtime directory: %w", err)
-	}
-	keyFile, err := os.CreateTemp(runtimeDir, "wg-private-*")
+	keyPath, err := writeTempWGKeyFile(configDir, serverPrivateKey)
 	if err != nil {
-		return nil, fmt.Errorf("create WireGuard key file: %w", err)
-	}
-	keyPath := keyFile.Name()
-	defer os.Remove(keyPath)
-	if err := keyFile.Chmod(0600); err != nil {
-		keyFile.Close()
 		return nil, err
 	}
-	if _, err := keyFile.WriteString(serverPrivateKey + "\n"); err != nil {
-		keyFile.Close()
-		return nil, err
-	}
-	if err := keyFile.Close(); err != nil {
-		return nil, err
-	}
-	if output, err := runCmd(
-		"wg", "set", wgIfaceName,
-		"private-key", keyPath,
-		"listen-port", strconv.Itoa(wgPort),
-	); err != nil {
+	defer func() { _ = os.Remove(keyPath) }()
+
+	if output, err := runCmd("wg", "set", wgIfaceName, "private-key", keyPath, "listen-port", strconv.Itoa(wgPort)); err != nil {
 		return nil, fmt.Errorf("configure kernel WireGuard: %s", output)
 	}
-	if err := configureInterface(wgIfaceName); err != nil {
+	if err := configureInterface(wgIfaceName, wgMTU); err != nil {
 		return nil, err
 	}
 	if err := setupFullConeNAT(wgIfaceName); err != nil {
@@ -142,27 +141,27 @@ func startKernelWG(serverPrivateKey string, wgPort int, configDir string) (wgDev
 	return dev, nil
 }
 
-func startWGBackend(mode, serverPrivateKey string, wgPort int, configDir string) (wgDevice, error) {
+func startWGBackend(mode, serverPrivateKey string, wgPort, wgMTU int, configDir string) (wgDevice, error) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	if mode == "" {
 		mode = "auto"
 	}
 	switch mode {
 	case "kernel":
-		return startKernelWG(serverPrivateKey, wgPort, configDir)
+		return startKernelWG(serverPrivateKey, wgPort, wgMTU, configDir)
 	case "userspace":
-		dev, err := startUserspaceWG(serverPrivateKey, wgPort)
+		dev, err := startUserspaceWG(serverPrivateKey, wgPort, wgMTU)
 		if err == nil {
 			logWGBackend("userspace")
 		}
 		return dev, err
 	case "auto":
-		if dev, err := startKernelWG(serverPrivateKey, wgPort, configDir); err == nil {
+		if dev, err := startKernelWG(serverPrivateKey, wgPort, wgMTU, configDir); err == nil {
 			return dev, nil
 		} else {
 			fmt.Printf("[WG] Kernel backend недоступен, использую userspace: %v\n", err)
 		}
-		dev, err := startUserspaceWG(serverPrivateKey, wgPort)
+		dev, err := startUserspaceWG(serverPrivateKey, wgPort, wgMTU)
 		if err == nil {
 			logWGBackend("userspace")
 		}

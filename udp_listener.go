@@ -5,14 +5,11 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"net"
 	"net/netip"
 	"runtime"
 	"sync"
-	"sync/atomic"
-	"time"
 
 	"github.com/pion/transport/v4/deadline"
 	"github.com/pion/transport/v4/packetio"
@@ -64,42 +61,7 @@ type opportunisticUDPListener struct {
 	transportCloseOnce sync.Once
 }
 
-type opportunisticUDPConn struct {
-	listener  *opportunisticUDPListener
-	remote    net.Addr
-	remoteKey netip.AddrPort
-	buffer    *packetio.Buffer
-
-	doneCh        chan struct{}
-	closeOnce     sync.Once
-	closed        atomic.Bool
-	accepted      bool
-	writeDeadline *deadline.Deadline
-}
-
-func udpAddrPort(addr net.Addr) (netip.AddrPort, bool) {
-	if u, ok := addr.(*net.UDPAddr); ok && u != nil {
-		ap := u.AddrPort()
-		if !ap.IsValid() {
-			return netip.AddrPort{}, false
-		}
-		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
-	}
-	if addr == nil {
-		return netip.AddrPort{}, false
-	}
-	ap, err := netip.ParseAddrPort(addr.String())
-	if err != nil {
-		return netip.AddrPort{}, false
-	}
-	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
-}
-
-func listenOpportunisticUDP(
-	network string,
-	addr *net.UDPAddr,
-	config opportunisticUDPListenConfig,
-) (*opportunisticUDPListener, error) {
+func normalizeListenConfig(config opportunisticUDPListenConfig) opportunisticUDPListenConfig {
 	if config.Backlog <= 0 {
 		config.Backlog = opportunisticUDPDefaultListenBacklog
 	}
@@ -112,7 +74,24 @@ func listenOpportunisticUDP(
 	if config.WriteQueueSize <= 0 {
 		config.WriteQueueSize = opportunisticUDPDefaultWriteQueueSize
 	}
+	return config
+}
 
+func listenerBatchIO(network string, addr *net.UDPAddr, packetConn *net.UDPConn) (udpBatchReader, udpBatchWriter) {
+	if runtime.GOOS != "linux" || network == "udp6" ||
+		(addr != nil && addr.IP != nil && addr.IP.To4() == nil) {
+		return nil, nil
+	}
+	batchIO := ipv4.NewPacketConn(packetConn)
+	return batchIO, batchIO
+}
+
+func listenOpportunisticUDP(
+	network string,
+	addr *net.UDPAddr,
+	config opportunisticUDPListenConfig,
+) (*opportunisticUDPListener, error) {
+	config = normalizeListenConfig(config)
 	packetConn, err := net.ListenUDP(network, addr)
 	if err != nil {
 		return nil, err
@@ -123,7 +102,6 @@ func listenOpportunisticUDP(
 			_ = packetConn.Close()
 		}
 	}()
-
 	if config.ReadBufferSize > 0 {
 		_ = packetConn.SetReadBuffer(config.ReadBufferSize)
 	}
@@ -131,24 +109,8 @@ func listenOpportunisticUDP(
 		_ = packetConn.SetWriteBuffer(config.WriteBufferSize)
 	}
 
-	var batchIO *ipv4.PacketConn
-	if runtime.GOOS == "linux" && network != "udp6" &&
-		(addr == nil || addr.IP == nil || addr.IP.To4() != nil) {
-		batchIO = ipv4.NewPacketConn(packetConn)
-	}
-
-	var batchReader udpBatchReader
-	var batchWriter udpBatchWriter
-	if batchIO != nil {
-		batchReader = batchIO
-		batchWriter = batchIO
-	}
-	writer := newOpportunisticUDPWriter(
-		packetConn,
-		batchWriter,
-		config.WriteBatchSize,
-		config.WriteQueueSize,
-	)
+	batchReader, batchWriter := listenerBatchIO(network, addr, packetConn)
+	writer := newOpportunisticUDPWriter(packetConn, batchWriter, config.WriteBatchSize, config.WriteQueueSize)
 	listener := &opportunisticUDPListener{
 		packetConn:    packetConn,
 		batchRead:     batchReader,
@@ -368,6 +330,24 @@ func (l *opportunisticUDPListener) connectionFor(
 	}
 }
 
+func udpAddrPort(addr net.Addr) (netip.AddrPort, bool) {
+	if u, ok := addr.(*net.UDPAddr); ok && u != nil {
+		ap := u.AddrPort()
+		if !ap.IsValid() {
+			return netip.AddrPort{}, false
+		}
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
+	}
+	if addr == nil {
+		return netip.AddrPort{}, false
+	}
+	ap, err := netip.ParseAddrPort(addr.String())
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
+}
+
 func (l *opportunisticUDPListener) removeConn(conn *opportunisticUDPConn) {
 	l.mu.Lock()
 	if current := l.conns[conn.remoteKey]; current == conn {
@@ -378,59 +358,4 @@ func (l *opportunisticUDPListener) removeConn(conn *opportunisticUDPConn) {
 	if shouldClose {
 		l.closeTransport()
 	}
-}
-
-func (c *opportunisticUDPConn) ReadFrom(payload []byte) (int, net.Addr, error) {
-	n, err := c.buffer.Read(payload)
-	return n, c.remote, err
-}
-
-func (c *opportunisticUDPConn) WriteTo(payload []byte, _ net.Addr) (int, error) {
-	select {
-	case <-c.doneCh:
-		return 0, net.ErrClosed
-	case <-c.writeDeadline.Done():
-		return 0, context.DeadlineExceeded
-	default:
-	}
-	return c.listener.writer.writeTo(
-		payload,
-		c.remote,
-		c.doneCh,
-		c.writeDeadline.Done(),
-	)
-}
-
-func (c *opportunisticUDPConn) Close() error {
-	err := c.closeLocal()
-	c.listener.removeConn(c)
-	return err
-}
-
-func (c *opportunisticUDPConn) closeLocal() error {
-	var err error
-	c.closeOnce.Do(func() {
-		c.closed.Store(true)
-		close(c.doneCh)
-		err = c.buffer.Close()
-	})
-	return err
-}
-
-func (c *opportunisticUDPConn) LocalAddr() net.Addr {
-	return c.listener.Addr()
-}
-
-func (c *opportunisticUDPConn) SetDeadline(value time.Time) error {
-	c.writeDeadline.Set(value)
-	return c.SetReadDeadline(value)
-}
-
-func (c *opportunisticUDPConn) SetReadDeadline(value time.Time) error {
-	return c.buffer.SetReadDeadline(value)
-}
-
-func (c *opportunisticUDPConn) SetWriteDeadline(value time.Time) error {
-	c.writeDeadline.Set(value)
-	return nil
 }

@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +21,7 @@ const (
 	defaultConfigPath = "/etc/wdtt/config.json"
 	defaultListenAddr = "0.0.0.0:56000"
 	defaultWGBackend  = "auto"
+	defaultWGMTU      = 1360
 )
 
 // PeerConfig represents a single WireGuard peer permitted on the server.
@@ -35,6 +35,7 @@ type PeerConfig struct {
 type ServerConfig struct {
 	Listen           string       `json:"listen"`
 	WGPort           int          `json:"wg_port"`
+	WGMTU            int          `json:"wg_mtu,omitempty"`
 	WGBackend        string       `json:"wg_backend"`
 	ManageInput      bool         `json:"manage_input"`
 	ServerPrivateKey string       `json:"server_private_key"`
@@ -67,14 +68,6 @@ func publicKeyFromPrivate(privB64 string) (string, error) {
 		return "", err
 	}
 	return base64.StdEncoding.EncodeToString(pub), nil
-}
-
-func b64ToHex(s string) (string, error) {
-	b, err := proto.ValidateWGKey(s)
-	if err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
 }
 
 func ensurePrivateDir(dir string) error {
@@ -171,6 +164,12 @@ func validateAndNormalizeServerConfig(cfg *ServerConfig) error {
 	}
 	if cfg.WGPort == 0 {
 		cfg.WGPort = defaultInternalWGPort
+	}
+	if cfg.WGMTU == 0 {
+		cfg.WGMTU = defaultWGMTU
+	}
+	if cfg.WGMTU < proto.MinMTU || cfg.WGMTU > proto.MaxMTU {
+		return fmt.Errorf("некорректный wg_mtu: %d (ожидается %d..%d)", cfg.WGMTU, proto.MinMTU, proto.MaxMTU)
 	}
 	cfg.WGBackend = strings.ToLower(strings.TrimSpace(cfg.WGBackend))
 	if cfg.WGBackend == "" {

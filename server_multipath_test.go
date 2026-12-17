@@ -129,8 +129,44 @@ func TestDeviceWGRelaySpillsOverWhenPrimaryAttachmentQueueIsFull(t *testing.T) {
 		if string(got) != "spilled-packet" {
 			t.Fatalf("unexpected spilled packet %q", got)
 		}
-		putDownlinkBuf(got)
+		proto.PutPacketBuf(got)
 	case <-time.After(time.Second):
 		t.Fatal("packet was dropped instead of spilling over to second attachment")
+	}
+}
+
+func TestDeviceWGRelaySpillsOverAtSoftQueueLimitBeforeBufferbloat(t *testing.T) {
+	listener, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	const sessionID = "test-softlimit-01234"
+	relay, first, err := acquireDeviceWGRelay(sessionID, listener.LocalAddr().String(), proto.Worker{Slot: 1, Attempt: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.release(first)
+	_, second, err := acquireDeviceWGRelay(sessionID, listener.LocalAddr().String(), proto.Worker{Slot: 2, Attempt: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.release(second)
+
+	for i := 0; i < wgRelaySoftQueueLimit; i++ {
+		first.downstream <- make([]byte, 64)
+	}
+
+	relay.dispatchPacket([]byte("avoid-bloat"))
+
+	select {
+	case got := <-second.downstream:
+		if string(got) != "avoid-bloat" {
+			t.Fatalf("unexpected packet %q", got)
+		}
+		proto.PutPacketBuf(got)
+	case <-time.After(time.Second):
+		t.Fatal("packet queued into congested path instead of spilling over at soft limit")
 	}
 }

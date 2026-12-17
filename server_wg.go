@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"net"
 	"os/exec"
 	"strings"
 
@@ -27,7 +28,7 @@ func removePeerFromWG(wgDev wgDevice, publicKey string) error {
 	if wgDev == nil || publicKey == "" {
 		return nil
 	}
-	pubHex, err := b64ToHex(publicKey)
+	pubHex, err := proto.WGKeyToHex(publicKey)
 	if err != nil {
 		return err
 	}
@@ -38,7 +39,7 @@ func upsertPeerInWG(wgDev wgDevice, peer PeerConfig) error {
 	if wgDev == nil || peer.PublicKey == "" || peer.Address == "" {
 		return nil
 	}
-	pubHex, err := b64ToHex(peer.PublicKey)
+	pubHex, err := proto.WGKeyToHex(peer.PublicKey)
 	if err != nil {
 		return err
 	}
@@ -51,14 +52,12 @@ func upsertPeerInWG(wgDev wgDevice, peer PeerConfig) error {
 
 func syncPeersToWG(wgDev wgDevice, desired []PeerConfig, applied map[string]PeerConfig) map[string]PeerConfig {
 	next := make(map[string]PeerConfig, len(desired))
-	addedOrUpdated := 0
-	removed := 0
+	addedOrUpdated, removed := 0, 0
 
 	desiredMap := make(map[string]PeerConfig, len(desired))
 	for _, peer := range desired {
 		desiredMap[peer.PublicKey] = peer
 	}
-
 	for pubKey, prev := range applied {
 		if _, keep := desiredMap[pubKey]; keep {
 			continue
@@ -70,7 +69,6 @@ func syncPeersToWG(wgDev wgDevice, desired []PeerConfig, applied map[string]Peer
 		}
 		removed++
 	}
-
 	for _, peer := range desired {
 		prev, exists := applied[peer.PublicKey]
 		if !exists || prev.Address != peer.Address {
@@ -85,89 +83,99 @@ func syncPeersToWG(wgDev wgDevice, desired []PeerConfig, applied map[string]Peer
 		}
 		next[peer.PublicKey] = peer
 	}
-
 	if addedOrUpdated > 0 || removed > 0 || applied == nil {
 		log.Printf("[WG] Пиры синхронизированы: всего=%d (+%d/-%d)", len(next), addedOrUpdated, removed)
 	}
 	return next
 }
 
-func startUserspaceWG(serverPrivateKey string, wgPort int) (*device.Device, error) {
-	if err := ensureServerInterfaceAvailable(); err != nil {
-		return nil, err
-	}
+type userspaceWGDevice struct {
+	dev  *device.Device
+	uapi net.Listener
+}
 
-	tunDev, err := tun.CreateTUN(wgIfaceName, proto.DefaultMTU)
+func (d *userspaceWGDevice) IpcSet(cfg string) error {
+	return d.dev.IpcSet(cfg)
+}
+
+func (d *userspaceWGDevice) Close() {
+	if d.uapi != nil {
+		_ = d.uapi.Close()
+	}
+	if d.dev != nil {
+		d.dev.Close()
+	}
+}
+
+func startUserspaceUAPI(ifaceName string, dev *device.Device) net.Listener {
+	uapiFile, err := ipc.UAPIOpen(ifaceName)
 	if err != nil {
-		return nil, fmt.Errorf("CreateTUN: %w", err)
+		return nil
 	}
-
-	ifaceName, err := tunDev.Name()
+	uapi, err := ipc.UAPIListen(ifaceName, uapiFile)
 	if err != nil {
-		tunDev.Close()
-		return nil, fmt.Errorf("TUN name: %w", err)
+		_ = uapiFile.Close()
+		return nil
 	}
-
-	logger := device.NewLogger(device.LogLevelError, "[WG] ")
-	bind := conn.NewDefaultBind()
-	dev := device.NewDevice(tunDev, bind, logger)
-
-	serverPrivHex, err := b64ToHex(serverPrivateKey)
-	if err != nil {
-		dev.Close()
-		return nil, err
-	}
-
-	if err := dev.IpcSet(fmt.Sprintf(
-		"private_key=%s\nlisten_port=%d\n",
-		serverPrivHex, wgPort,
-	)); err != nil {
-		dev.Close()
-		return nil, fmt.Errorf("IpcSet: %w", err)
-	}
-
-	if err := dev.Up(); err != nil {
-		dev.Close()
-		return nil, fmt.Errorf("device.Up: %w", err)
-	}
-
-	if err := configureInterface(ifaceName); err != nil {
-		dev.Close()
-		return nil, err
-	}
-
-	if err := setupFullConeNAT(ifaceName); err != nil {
-		dev.Close()
-		return nil, err
-	}
-
 	go func() {
-		uapiFile, err := ipc.UAPIOpen(ifaceName)
-		if err != nil {
-			return
-		}
-		uapi, err := ipc.UAPIListen(ifaceName, uapiFile)
-		if err != nil {
-			return
-		}
-		defer uapi.Close()
 		for {
-			c, err := uapi.Accept()
-			if err != nil {
+			c, acceptErr := uapi.Accept()
+			if acceptErr != nil {
 				return
 			}
 			go dev.IpcHandle(c)
 		}
 	}()
-
-	log.Printf("[WG] Запущен на порту %d", wgPort)
-	return dev, nil
+	return uapi
 }
 
-func configureInterface(ifaceName string) error {
+func startUserspaceWG(serverPrivateKey string, wgPort, wgMTU int) (wgDevice, error) {
+	if err := ensureServerInterfaceAvailable(); err != nil {
+		return nil, err
+	}
+	if wgMTU < proto.MinMTU || wgMTU > proto.MaxMTU {
+		wgMTU = defaultWGMTU
+	}
+	tunDev, err := tun.CreateTUN(wgIfaceName, wgMTU)
+	if err != nil {
+		return nil, fmt.Errorf("CreateTUN: %w", err)
+	}
+	ifaceName, err := tunDev.Name()
+	if err != nil {
+		_ = tunDev.Close()
+		return nil, fmt.Errorf("TUN name: %w", err)
+	}
+	dev := device.NewDevice(tunDev, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "[WG] "))
+	serverPrivHex, err := proto.WGKeyToHex(serverPrivateKey)
+	if err != nil {
+		dev.Close()
+		return nil, err
+	}
+	if err := dev.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=%d\n", serverPrivHex, wgPort)); err != nil {
+		dev.Close()
+		return nil, fmt.Errorf("IpcSet: %w", err)
+	}
+	if err := dev.Up(); err != nil {
+		dev.Close()
+		return nil, fmt.Errorf("device.Up: %w", err)
+	}
+	if err := configureInterface(ifaceName, wgMTU); err != nil {
+		dev.Close()
+		return nil, err
+	}
+	if err := setupFullConeNAT(ifaceName); err != nil {
+		dev.Close()
+		return nil, err
+	}
+	uapi := startUserspaceUAPI(ifaceName, dev)
+	log.Printf("[WG] Запущен на порту %d (MTU=%d)", wgPort, wgMTU)
+	return &userspaceWGDevice{dev: dev, uapi: uapi}, nil
+}
+
+func configureInterface(ifaceName string, wgMTU int) error {
 	for _, cmd := range [][]string{
 		{"ip", "addr", "add", wgServerCIDR, "dev", ifaceName},
-		{"ip", "link", "set", "mtu", fmt.Sprintf("%d", proto.DefaultMTU), "dev", ifaceName},
+		{"ip", "link", "set", "mtu", fmt.Sprintf("%d", wgMTU), "dev", ifaceName},
 		{"ip", "link", "set", ifaceName, "up"},
 	} {
 		out, err := runCmd(cmd[0], cmd[1:]...)

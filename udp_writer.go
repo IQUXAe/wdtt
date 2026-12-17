@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"golang.org/x/net/ipv4"
+	"wdtt.local/proto"
 )
 
 type udpBatchWriter interface {
@@ -87,7 +88,6 @@ type opportunisticUDPWriter struct {
 	items    []udpWriteItem
 	messages []ipv4.Message
 	buffers  [][]byte
-	bufPool  sync.Pool
 
 	stats opportunisticUDPWriteStats
 }
@@ -115,26 +115,16 @@ func newOpportunisticUDPWriter(
 		messages:     make([]ipv4.Message, maxBatchSize),
 		buffers:      make([][]byte, maxBatchSize),
 	}
-	writer.bufPool.New = func() any {
-		return make([]byte, 2048)
-	}
 	go writer.run()
 	return writer
 }
 
 func (w *opportunisticUDPWriter) getBuf(size int) []byte {
-	b := w.bufPool.Get().([]byte)
-	if cap(b) < size {
-		return make([]byte, size)
-	}
-	return b[:size]
+	return proto.GetPacketBuf(size)
 }
 
 func (w *opportunisticUDPWriter) putBuf(b []byte) {
-	if b == nil || cap(b) < 2048 || cap(b) > opportunisticUDPReceiveMTU {
-		return
-	}
-	w.bufPool.Put(b[:cap(b)])
+	proto.PutPacketBuf(b)
 }
 
 func (w *opportunisticUDPWriter) WriteTo(payload []byte, addr net.Addr) (int, error) {

@@ -41,7 +41,9 @@ func (s *serverSessionSender) sendControl(payload []byte) error {
 		return err
 	}
 	s.buf = wire[:0]
-	_ = s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
 	_, err = s.conn.WriteTo(wire, s.remote)
 	_ = s.conn.SetWriteDeadline(time.Time{})
 	return err
@@ -62,9 +64,14 @@ func (s *serverSessionSender) sendData(wgPacket []byte) error {
 }
 
 func authenticateInitialHello(clientConn net.PacketConn, obfsKey []byte) ([]byte, string, proto.Worker, bool) {
-	wireBuf := make([]byte, 2048)
-	plainBuf := make([]byte, 2048)
-	_ = clientConn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	wireBuf := proto.GetPacketBuf(2048)
+	plainBuf := proto.GetPacketBuf(2048)
+	defer proto.PutPacketBuf(wireBuf)
+	defer proto.PutPacketBuf(plainBuf)
+
+	if err := clientConn.SetReadDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		return nil, "", proto.Worker{}, false
+	}
 	n, _, err := clientConn.ReadFrom(wireBuf)
 	_ = clientConn.SetReadDeadline(time.Time{})
 	if err != nil {
@@ -113,13 +120,37 @@ func handleConn(ctx context.Context, clientConn net.PacketConn, remoteAddr net.A
 	if attachment.queue != nil {
 		go attachment.queue.Run(pctx, "server_downlink", "standard")
 	}
-	context.AfterFunc(pctx, func() { _ = clientConn.SetDeadline(time.Now()) })
+	stopDeadline := context.AfterFunc(pctx, func() { _ = clientConn.SetDeadline(time.Now()) })
+	defer stopDeadline()
 
 	var proxyWg sync.WaitGroup
 	proxyWg.Add(2)
-	go relayClientToWG(pctx, pcancel, &proxyWg, clientConn, sender, obfsKey, relay, attachment, initialHello)
+	go relayClientToWG(pctx, pcancel, &proxyWg, clientConn, sender, obfsKey, relay, attachment, initialHello, sessionID, worker)
 	go relayWGToClient(pctx, pcancel, &proxyWg, sender, attachment)
 	proxyWg.Wait()
+}
+
+func handleServerControlPacket(
+	sender *serverSessionSender,
+	ctrl, initialHello []byte,
+	sessionID string,
+	worker proto.Worker,
+) (keepRunning bool) {
+	switch {
+	case len(ctrl) == 1 && ctrl[0] == proto.KeepaliveByte:
+		return sender.sendControl([]byte{proto.KeepaliveByte}) == nil
+	case bytes.Equal(ctrl, initialHello):
+		return sender.sendControl(proto.HelloReplyOK) == nil
+	}
+	// If a restarted worker reuses the same TURN external IP:port before the
+	// idle timeout expires, retire this connection immediately so the next
+	// hello retry attaches cleanly instead of waiting 90s.
+	if newSession, newWorker, ok := proto.ParseHello(ctrl); ok {
+		if newSession != sessionID || newWorker.Slot != worker.Slot || newWorker.Attempt > worker.Attempt {
+			return false
+		}
+	}
+	return true
 }
 
 func relayClientToWG(
@@ -132,55 +163,42 @@ func relayClientToWG(
 	relay *deviceWGRelay,
 	attachment *deviceWGAttachment,
 	initialHello []byte,
+	sessionID string,
+	worker proto.Worker,
 ) {
 	defer proxyWg.Done()
 	defer pcancel()
-	wireBuf := getBuf()
-	plainBuf := getBuf()
-	defer putBuf(wireBuf)
-	defer putBuf(plainBuf)
+	wireBuf := proto.GetPacketBuf(2048)
+	plainBuf := proto.GetPacketBuf(2048)
+	defer proto.PutPacketBuf(wireBuf)
+	defer proto.PutPacketBuf(plainBuf)
 
 	var lastDeadline time.Time
-	for {
-		if pctx.Err() != nil {
-			return
-		}
+	for pctx.Err() == nil {
 		if now := time.Now(); lastDeadline.IsZero() || now.Sub(lastDeadline) >= readDeadlineRefreshInterval {
 			_ = clientConn.SetReadDeadline(now.Add(clientIdleTimeout))
 			lastDeadline = now
 		}
-		nn, _, err := clientConn.ReadFrom(*wireBuf)
+		nn, _, err := clientConn.ReadFrom(wireBuf)
 		if err != nil {
 			return
 		}
-		raw := (*wireBuf)[:nn]
+		raw := wireBuf[:nn]
 		if proto.IsControlPacket(raw) {
-			m, openErr := proto.OpenControl(obfsKey, raw, *plainBuf)
-			if openErr != nil {
-				continue
-			}
-			ctrl := (*plainBuf)[:m]
-			switch {
-			case len(ctrl) == 1 && ctrl[0] == proto.KeepaliveByte:
-				if err := sender.sendControl([]byte{proto.KeepaliveByte}); err != nil {
-					return
-				}
-			case bytes.Equal(ctrl, initialHello):
-				if err := sender.sendControl(proto.HelloReplyOK); err != nil {
-					return
-				}
+			m, openErr := proto.OpenControl(obfsKey, raw, plainBuf)
+			if openErr == nil && !handleServerControlPacket(sender, plainBuf[:m], initialHello, sessionID, worker) {
+				return
 			}
 			continue
 		}
-
-		m, unmaskErr := proto.UnmaskData(obfsKey, raw, *plainBuf)
-		if unmaskErr != nil || !proto.IsWireGuardPacket((*plainBuf)[:m]) {
+		m, unmaskErr := proto.UnmaskData(obfsKey, raw, plainBuf)
+		if unmaskErr != nil || !proto.IsWireGuardPacket(plainBuf[:m]) {
 			continue
 		}
 		if attachment.queue != nil {
 			attachment.queue.Received.Add(uint64(m))
 		}
-		if err := relay.writeFrom(attachment, (*plainBuf)[:m]); err != nil {
+		if err := relay.writeFrom(attachment, plainBuf[:m]); err != nil {
 			return
 		}
 		atomic.AddInt64(&totalBytesFromClient, int64(m))
@@ -196,10 +214,7 @@ func relayWGToClient(
 ) {
 	defer proxyWg.Done()
 	defer pcancel()
-	for {
-		if pctx.Err() != nil {
-			return
-		}
+	for pctx.Err() == nil {
 		packet, ok := attachment.takeData(pctx)
 		if !ok {
 			return
@@ -210,7 +225,7 @@ func relayWGToClient(
 			writeStarted = time.Now()
 		}
 		err := sender.sendData(packet)
-		putDownlinkBuf(packet)
+		proto.PutPacketBuf(packet)
 		if attachment.queue != nil {
 			attachment.queue.NoteWrite(writeStarted, nn, err)
 		}

@@ -14,31 +14,11 @@ import (
 )
 
 const (
-	wgRelayDownlinkBuf   = 1024
-	wgRelayReadBatchSize = 64
-	wgRelaySocketBufSize = 4 * 1024 * 1024
+	wgRelayDownlinkBuf    = 512
+	wgRelaySoftQueueLimit = 64
+	wgRelayReadBatchSize  = 64
+	wgRelaySocketBufSize  = 4 * 1024 * 1024
 )
-
-var downlinkBufPool = sync.Pool{
-	New: func() any {
-		return make([]byte, 2048)
-	},
-}
-
-func getDownlinkBuf(size int) []byte {
-	b := downlinkBufPool.Get().([]byte)
-	if cap(b) < size {
-		b = make([]byte, size)
-	}
-	return b[:size]
-}
-
-func putDownlinkBuf(b []byte) {
-	if cap(b) < 2048 {
-		return
-	}
-	downlinkBufPool.Put(b[:cap(b)])
-}
 
 // A WireGuard peer has one roaming UDP endpoint. A deviceWGRelay gives all
 // workers of one transport session a single stable source socket and multiplexes
@@ -54,6 +34,13 @@ type deviceWGAttachment struct {
 
 func (a *deviceWGAttachment) isRetired() bool {
 	return a.retired.Load()
+}
+
+func (a *deviceWGAttachment) queueDepth() int {
+	if a.queue != nil {
+		return len(a.queue.Items)
+	}
+	return len(a.downstream)
 }
 
 func (a *deviceWGAttachment) offerData(p []byte) bool {
@@ -92,7 +79,7 @@ func (a *deviceWGAttachment) drainDownlink() {
 		for {
 			select {
 			case item := <-a.queue.Items:
-				putDownlinkBuf(item.Data)
+				proto.PutPacketBuf(item.Data)
 			default:
 				return
 			}
@@ -101,7 +88,7 @@ func (a *deviceWGAttachment) drainDownlink() {
 	for {
 		select {
 		case pkt := <-a.downstream:
-			putDownlinkBuf(pkt)
+			proto.PutPacketBuf(pkt)
 		default:
 			return
 		}
@@ -130,6 +117,33 @@ var deviceWGRelays = struct {
 	byKey map[string]*deviceWGRelay
 }{byKey: make(map[string]*deviceWGRelay)}
 
+func getOrCreateWGRelayLocked(key, wgEndpoint string) (*deviceWGRelay, bool, error) {
+	if relay := deviceWGRelays.byKey[key]; relay != nil {
+		return relay, false, nil
+	}
+	remote, err := net.ResolveUDPAddr("udp", wgEndpoint)
+	if err != nil {
+		return nil, false, err
+	}
+	conn, err := net.DialUDP("udp", nil, remote)
+	if err != nil {
+		return nil, false, err
+	}
+	_ = conn.SetReadBuffer(wgRelaySocketBufSize)
+	_ = conn.SetWriteBuffer(wgRelaySocketBufSize)
+	relay := &deviceWGRelay{
+		key:         key,
+		conn:        conn,
+		isIPv4:      remote.IP != nil && remote.IP.To4() != nil,
+		attachments: make(map[*deviceWGAttachment]struct{}),
+		bySlot:      make(map[uint32]*deviceWGAttachment),
+		maxAttempt:  make(map[uint32]uint64),
+	}
+	deviceWGRelays.byKey[key] = relay
+	go relay.readLoop()
+	return relay, true, nil
+}
+
 func acquireDeviceWGRelay(
 	sessionID, wgEndpoint string,
 	worker proto.Worker,
@@ -139,30 +153,9 @@ func acquireDeviceWGRelay(
 	deviceWGRelays.Lock()
 	defer deviceWGRelays.Unlock()
 
-	relay := deviceWGRelays.byKey[key]
-	created := false
-	if relay == nil {
-		remote, err := net.ResolveUDPAddr("udp", wgEndpoint)
-		if err != nil {
-			return nil, nil, err
-		}
-		conn, err := net.DialUDP("udp", nil, remote)
-		if err != nil {
-			return nil, nil, err
-		}
-		_ = conn.SetReadBuffer(wgRelaySocketBufSize)
-		_ = conn.SetWriteBuffer(wgRelaySocketBufSize)
-		relay = &deviceWGRelay{
-			key:         key,
-			conn:        conn,
-			isIPv4:      remote.IP != nil && remote.IP.To4() != nil,
-			attachments: make(map[*deviceWGAttachment]struct{}),
-			bySlot:      make(map[uint32]*deviceWGAttachment),
-			maxAttempt:  make(map[uint32]uint64),
-		}
-		deviceWGRelays.byKey[key] = relay
-		created = true
-		go relay.readLoop()
+	relay, created, err := getOrCreateWGRelayLocked(key, wgEndpoint)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	attachment := &deviceWGAttachment{
@@ -175,16 +168,27 @@ func acquireDeviceWGRelay(
 		attachment.queue = proto.NewTransportQueue(wgRelayDownlinkBuf)
 	}
 
+	retiredConn, err := relay.attachWorker(worker, attachment)
+	if err != nil {
+		if created {
+			relay.closeIfUnusedLocked(deviceWGRelays.byKey)
+		}
+		return nil, nil, err
+	}
+	if retiredConn != nil {
+		_ = retiredConn.SetDeadline(time.Now())
+	}
+	return relay, attachment, nil
+}
+
+func (relay *deviceWGRelay) attachWorker(worker proto.Worker, attachment *deviceWGAttachment) (net.PacketConn, error) {
 	var retiredConn net.PacketConn
 	relay.mu.Lock()
+	defer relay.mu.Unlock()
 	if worker.Valid() {
 		prevAttempt := relay.maxAttempt[worker.Slot]
 		if worker.Attempt < prevAttempt || (worker.Attempt == prevAttempt && relay.bySlot[worker.Slot] != nil) {
-			relay.mu.Unlock()
-			if created {
-				relay.closeIfUnusedLocked(deviceWGRelays.byKey)
-			}
-			return nil, nil, errors.New("stale worker attempt")
+			return nil, errors.New("stale worker attempt")
 		}
 		if old := relay.bySlot[worker.Slot]; old != nil {
 			old.retired.Store(true)
@@ -196,12 +200,7 @@ func acquireDeviceWGRelay(
 	}
 	relay.attachments[attachment] = struct{}{}
 	relay.order = append(relay.order, attachment)
-	relay.mu.Unlock()
-
-	if retiredConn != nil {
-		_ = retiredConn.SetDeadline(time.Now())
-	}
-	return relay, attachment, nil
+	return retiredConn, nil
 }
 
 func (relay *deviceWGRelay) closeIfUnusedLocked(registry map[string]*deviceWGRelay) {
@@ -276,28 +275,17 @@ func (relay *deviceWGRelay) writeFrom(attachment *deviceWGAttachment, packet []b
 	return err
 }
 
-func (relay *deviceWGRelay) dispatchPacket(packet []byte) {
-	pkt := getDownlinkBuf(len(packet))
-	copy(pkt, packet)
-
-	relay.mu.Lock()
-	if relay.closed || len(relay.order) == 0 {
-		relay.mu.Unlock()
-		putDownlinkBuf(pkt)
-		return
-	}
-
-	nw := len(relay.order)
-	idx := relay.rrIndex % nw
-	sent := false
+func (relay *deviceWGRelay) tryDispatchPass(pkt []byte, idx, nw, maxDepth int) bool {
 	for offset := 0; offset < nw; offset++ {
 		candidateIdx := (idx + offset) % nw
 		candidate := relay.order[candidateIdx]
 		if _, attached := relay.attachments[candidate]; !attached || candidate.isRetired() {
 			continue
 		}
+		if maxDepth > 0 && candidate.queueDepth() >= maxDepth {
+			continue
+		}
 		if candidate.offerData(pkt) {
-			sent = true
 			if offset == 0 {
 				relay.rrCount++
 				if relay.rrCount >= multipathRelayChunk {
@@ -308,8 +296,30 @@ func (relay *deviceWGRelay) dispatchPacket(packet []byte) {
 				relay.rrIndex = candidateIdx
 				relay.rrCount = 1
 			}
-			break
+			return true
 		}
+	}
+	return false
+}
+
+func (relay *deviceWGRelay) dispatchPacket(packet []byte) {
+	pkt := proto.GetPacketBuf(len(packet))
+	copy(pkt, packet)
+
+	relay.mu.Lock()
+	if relay.closed || len(relay.order) == 0 {
+		relay.mu.Unlock()
+		proto.PutPacketBuf(pkt)
+		return
+	}
+
+	nw := len(relay.order)
+	idx := relay.rrIndex % nw
+	// Prefer uncongested paths (< wgRelaySoftQueueLimit) before spilling over
+	// into deep queues, avoiding bufferbloat on slow/stalled TURN workers.
+	sent := relay.tryDispatchPass(pkt, idx, nw, wgRelaySoftQueueLimit)
+	if !sent {
+		sent = relay.tryDispatchPass(pkt, idx, nw, 0)
 	}
 	if !sent {
 		relay.rrIndex = (idx + 1) % nw
@@ -318,7 +328,7 @@ func (relay *deviceWGRelay) dispatchPacket(packet []byte) {
 	relay.mu.Unlock()
 
 	if !sent {
-		putDownlinkBuf(pkt)
+		proto.PutPacketBuf(pkt)
 	}
 }
 
@@ -357,13 +367,3 @@ func (relay *deviceWGRelay) readBatchLoop() {
 		}
 	}
 }
-
-var bufPool = sync.Pool{
-	New: func() interface{} {
-		b := make([]byte, 2048)
-		return &b
-	},
-}
-
-func getBuf() *[]byte  { return bufPool.Get().(*[]byte) }
-func putBuf(b *[]byte) { bufPool.Put(b) }
