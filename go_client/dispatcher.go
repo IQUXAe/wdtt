@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"log"
 	"net"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,10 +21,6 @@ const (
 	localRelayBatchSize   = 32
 	workerSoftQueueLimit  = 64
 	deviceWakeHealthGrace = 60 * time.Second
-
-	// chunkSize — количество последовательных пакетов, отправляемых в один worker
-	// перед переключением на следующий (уменьшает reorder в TCP внутри WireGuard).
-	chunkSize = 64
 )
 
 func isWireGuardUserDataPacket(packet []byte) bool {
@@ -176,18 +171,11 @@ func (d *Dispatcher) Unregister(slot *WorkerSlot) {
 }
 
 func localIPv4BatchConn(conn relayPacketIO) *ipv4.PacketConn {
-	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+	pc, ok := conn.(net.PacketConn)
+	if !ok {
 		return nil
 	}
-	uc, ok := conn.(*net.UDPConn)
-	if !ok || uc == nil {
-		return nil
-	}
-	la, ok := uc.LocalAddr().(*net.UDPAddr)
-	if !ok || la.IP == nil || la.IP.To4() == nil {
-		return nil
-	}
-	return ipv4.NewPacketConn(uc)
+	return proto.NewIPv4BatchConn(pc)
 }
 
 func (d *Dispatcher) readLoop() {
@@ -265,12 +253,16 @@ func (d *Dispatcher) tryDispatchPass(
 	sleeping bool,
 	maxDepth int,
 	minRTTNs int64,
+	maxTier proto.PathTier,
 ) bool {
 	nw := len(ws)
 	for offset := 0; offset < nw; offset++ {
 		candidateIdx := (idx + offset) % nw
 		candidate := ws[candidateIdx]
 		if !workerEligibleForWakeGeneration(candidate, wakeGen, sleeping) {
+			continue
+		}
+		if proto.PathTierFromKind(candidate.pathKind) > maxTier {
 			continue
 		}
 		if maxDepth > 0 && candidate.queueDepth() >= maxDepth {
@@ -280,16 +272,7 @@ func (d *Dispatcher) tryDispatchPass(
 			continue
 		}
 		if candidate.offerData(pkt) {
-			if offset == 0 {
-				d.rrCount++
-			} else {
-				d.rrIndex = candidateIdx
-				d.rrCount = 1
-			}
-			if d.rrCount >= chunkSize {
-				d.rrIndex = (candidateIdx + 1) % nw
-				d.rrCount = 0
-			}
+			proto.AdvanceMultipathRR(&d.rrIndex, &d.rrCount, offset, candidateIdx, nw, proto.MultipathRelayChunk)
 			return true
 		}
 	}
@@ -310,16 +293,23 @@ func (d *Dispatcher) dispatchPacket(pkt []byte) {
 	wakeGen := d.wakeGeneration.Load()
 	sleeping := d.deviceSleeping.Load()
 	idx := d.rrIndex % nw
-	minRTT := minEligibleWorkerRTT(ws, wakeGen, sleeping)
+	minUDPRTT := minEligibleWorkerRTT(ws, wakeGen, sleeping, proto.PathTierUDP)
+	minAnyRTT := minEligibleWorkerRTT(ws, wakeGen, sleeping, proto.PathTierStream)
 
-	// Prefer fast, uncongested workers first; spill to slower/deeper queues
-	// only if fast paths cannot accept the packet.
-	sent := d.tryDispatchPass(pkt, ws, idx, wakeGen, sleeping, workerSoftQueueLimit, minRTT)
-	if !sent && minRTT > 0 {
-		sent = d.tryDispatchPass(pkt, ws, idx, wakeGen, sleeping, workerSoftQueueLimit, 0)
+	// Prefer fast, uncongested UDP workers first; fall back to slower/stream
+	// workers only when primary UDP paths cannot absorb the burst.
+	sent := d.tryDispatchPass(pkt, ws, idx, wakeGen, sleeping, workerSoftQueueLimit, minUDPRTT, proto.PathTierUDP)
+	if !sent && minUDPRTT > 0 {
+		sent = d.tryDispatchPass(pkt, ws, idx, wakeGen, sleeping, workerSoftQueueLimit, 0, proto.PathTierUDP)
 	}
 	if !sent {
-		sent = d.tryDispatchPass(pkt, ws, idx, wakeGen, sleeping, 0, 0)
+		sent = d.tryDispatchPass(pkt, ws, idx, wakeGen, sleeping, workerSoftQueueLimit, minAnyRTT, proto.PathTierStream)
+	}
+	if !sent && minAnyRTT > 0 {
+		sent = d.tryDispatchPass(pkt, ws, idx, wakeGen, sleeping, workerSoftQueueLimit, 0, proto.PathTierStream)
+	}
+	if !sent {
+		sent = d.tryDispatchPass(pkt, ws, idx, wakeGen, sleeping, 0, 0, proto.PathTierStream)
 	}
 	if !sent {
 		d.rrIndex = (idx + 1) % nw

@@ -32,9 +32,7 @@ func wireGuardKeyToHex(value string) (string, error) {
 
 func parseWgQuickConfig(rawConfig string) (*wgQuickConfig, error) {
 	config := &wgQuickConfig{mtu: socksWireGuardDefaultMTU, keepalive: 25}
-	section := ""
-	peerCount := 0
-
+	section, peerCount := "", 0
 	for lineNumber, rawLine := range strings.Split(rawConfig, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
@@ -50,76 +48,92 @@ func parseWgQuickConfig(rawConfig string) (*wgQuickConfig, error) {
 			}
 			continue
 		}
-
 		key, value, ok := strings.Cut(line, "=")
 		if !ok {
 			return nil, fmt.Errorf("строка %d: ожидается key = value", lineNumber+1)
 		}
-		key = strings.ToLower(strings.TrimSpace(key))
-		value = strings.TrimSpace(value)
-		switch section {
-		case "interface":
-			switch key {
-			case "privatekey":
-				parsed, err := wireGuardKeyToHex(value)
-				if err != nil {
-					return nil, fmt.Errorf("PrivateKey: %w", err)
-				}
-				config.privateKeyHex = parsed
-			case "address":
-				for _, part := range strings.Split(value, ",") {
-					prefix, err := netip.ParsePrefix(strings.TrimSpace(part))
-					if err != nil {
-						return nil, fmt.Errorf("Address %q: %w", part, err)
-					}
-					config.addresses = append(config.addresses, prefix.Addr())
-				}
-			case "dns":
-				for _, part := range strings.Split(value, ",") {
-					address, err := netip.ParseAddr(strings.TrimSpace(part))
-					if err != nil {
-						return nil, fmt.Errorf("DNS %q: нужен IP-адрес", part)
-					}
-					config.dns = append(config.dns, address)
-				}
-			case "mtu":
-				mtu, err := strconv.Atoi(value)
-				if err != nil || mtu < 576 || mtu > 65535 {
-					return nil, fmt.Errorf("MTU %q вне диапазона 576..65535", value)
-				}
-				config.mtu = mtu
-			}
-		case "peer":
-			switch key {
-			case "publickey":
-				parsed, err := wireGuardKeyToHex(value)
-				if err != nil {
-					return nil, fmt.Errorf("PublicKey: %w", err)
-				}
-				config.peerPublicHex = parsed
-			case "allowedips":
-				for _, part := range strings.Split(value, ",") {
-					prefix, err := netip.ParsePrefix(strings.TrimSpace(part))
-					if err != nil {
-						return nil, fmt.Errorf("AllowedIPs %q: %w", part, err)
-					}
-					config.allowedIPs = append(config.allowedIPs, prefix)
-				}
-			case "endpoint":
-				if _, _, err := netSplitHostPortStrict(value); err != nil {
-					return nil, fmt.Errorf("Endpoint %q: %w", value, err)
-				}
-				config.endpoint = value
-			case "persistentkeepalive":
-				seconds, err := strconv.Atoi(value)
-				if err != nil || seconds < 0 || seconds > 65535 {
-					return nil, fmt.Errorf("PersistentKeepalive %q вне диапазона 0..65535", value)
-				}
-				config.keepalive = uint16(seconds)
-			}
+		if err := applyWgQuickField(config, section, strings.ToLower(strings.TrimSpace(key)), strings.TrimSpace(value)); err != nil {
+			return nil, err
 		}
 	}
+	return finalizeWgQuickConfig(config, peerCount)
+}
 
+func applyWgQuickField(config *wgQuickConfig, section, key, value string) error {
+	switch section {
+	case "interface":
+		return applyWgInterfaceField(config, key, value)
+	case "peer":
+		return applyWgPeerField(config, key, value)
+	}
+	return nil
+}
+
+func applyWgInterfaceField(config *wgQuickConfig, key, value string) error {
+	switch key {
+	case "privatekey":
+		parsed, err := wireGuardKeyToHex(value)
+		if err != nil {
+			return fmt.Errorf("PrivateKey: %w", err)
+		}
+		config.privateKeyHex = parsed
+	case "address":
+		return appendWgPrefixes(&config.addresses, value, "Address", func(p netip.Prefix) netip.Addr { return p.Addr() })
+	case "dns":
+		for _, part := range strings.Split(value, ",") {
+			address, err := netip.ParseAddr(strings.TrimSpace(part))
+			if err != nil {
+				return fmt.Errorf("DNS %q: нужен IP-адрес", part)
+			}
+			config.dns = append(config.dns, address)
+		}
+	case "mtu":
+		mtu, err := strconv.Atoi(value)
+		if err != nil || mtu < 576 || mtu > 65535 {
+			return fmt.Errorf("MTU %q вне диапазона 576..65535", value)
+		}
+		config.mtu = mtu
+	}
+	return nil
+}
+
+func applyWgPeerField(config *wgQuickConfig, key, value string) error {
+	switch key {
+	case "publickey":
+		parsed, err := wireGuardKeyToHex(value)
+		if err != nil {
+			return fmt.Errorf("PublicKey: %w", err)
+		}
+		config.peerPublicHex = parsed
+	case "allowedips":
+		return appendWgPrefixes(&config.allowedIPs, value, "AllowedIPs", func(p netip.Prefix) netip.Prefix { return p })
+	case "endpoint":
+		if _, _, err := netSplitHostPortStrict(value); err != nil {
+			return fmt.Errorf("Endpoint %q: %w", value, err)
+		}
+		config.endpoint = value
+	case "persistentkeepalive":
+		seconds, err := strconv.Atoi(value)
+		if err != nil || seconds < 0 || seconds > 65535 {
+			return fmt.Errorf("PersistentKeepalive %q вне диапазона 0..65535", value)
+		}
+		config.keepalive = uint16(seconds)
+	}
+	return nil
+}
+
+func appendWgPrefixes[T any](dst *[]T, value, label string, mapFn func(netip.Prefix) T) error {
+	for _, part := range strings.Split(value, ",") {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(part))
+		if err != nil {
+			return fmt.Errorf("%s %q: %w", label, part, err)
+		}
+		*dst = append(*dst, mapFn(prefix))
+	}
+	return nil
+}
+
+func finalizeWgQuickConfig(config *wgQuickConfig, peerCount int) (*wgQuickConfig, error) {
 	if peerCount != 1 || config.privateKeyHex == "" || config.peerPublicHex == "" {
 		return nil, fmt.Errorf("конфигурация не содержит полный Interface/Peer")
 	}

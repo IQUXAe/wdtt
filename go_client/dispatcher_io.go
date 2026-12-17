@@ -87,19 +87,7 @@ func (d *Dispatcher) flushReturnBatch(batchConn *ipv4.PacketConn, pkts [][]byte,
 	if len(pkts) == 1 {
 		_, writeErr = d.localConn.WriteTo(pkts[0], addr)
 	} else {
-		for sent := 0; sent < len(pkts); {
-			n, err := batchConn.WriteBatch(messages[sent:], 0)
-			if n > 0 {
-				sent += n
-			}
-			if err != nil {
-				writeErr = err
-				break
-			}
-			if n == 0 {
-				break
-			}
-		}
+		_, _, _, writeErr = proto.WriteIPv4Batch(batchConn, messages)
 	}
 	for i := range pkts {
 		buffers[i] = nil

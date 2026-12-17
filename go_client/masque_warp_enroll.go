@@ -53,14 +53,14 @@ type warpAccountData struct {
 	} `json:"config"`
 }
 
-func enrollWarpMasque(ctx context.Context, deviceName string) (*warpMasqueConfig, error) {
+func createWarpAccount(ctx context.Context) (warpAccountData, error) {
 	wgKey, err := randomBytes(32)
 	if err != nil {
-		return nil, fmt.Errorf("этап 1/4, создание ключа устройства WARP: %w", err)
+		return warpAccountData{}, fmt.Errorf("этап 1/4, создание ключа устройства WARP: %w", err)
 	}
 	serial, err := randomBytes(8)
 	if err != nil {
-		return nil, fmt.Errorf("этап 1/4, создание идентификатора устройства WARP: %w", err)
+		return warpAccountData{}, fmt.Errorf("этап 1/4, создание идентификатора устройства WARP: %w", err)
 	}
 	registration := warpRegistrationRequest{
 		Key:     base64.StdEncoding.EncodeToString(wgKey),
@@ -73,13 +73,20 @@ func enrollWarpMasque(ctx context.Context, deviceName string) (*warpMasqueConfig
 	}
 	var registered warpAccountData
 	if err := warpAPIRequest(ctx, http.MethodPost, warpAPIBaseURL+"/reg", "", registration, &registered); err != nil {
-		return nil, fmt.Errorf("этап 1/4, создание устройства WARP: %w", err)
+		return warpAccountData{}, fmt.Errorf("этап 1/4, создание устройства WARP: %w", err)
 	}
 	if registered.ID == "" || registered.Token == "" {
-		return nil, errors.New("этап 1/4, создание устройства WARP: Cloudflare не вернул ID или токен")
+		return warpAccountData{}, errors.New("этап 1/4, создание устройства WARP: Cloudflare не вернул ID или токен")
 	}
 	logMasque("этап 1/4 завершён: устройство WARP создано в Cloudflare; этап 2/4 — включаем для него MASQUE")
+	return registered, nil
+}
 
+func enrollWarpMasque(ctx context.Context, deviceName string) (*warpMasqueConfig, error) {
+	registered, err := createWarpAccount(ctx)
+	if err != nil {
+		return nil, err
+	}
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("этап 2/4, создание ключа MASQUE: %w", err)
@@ -93,10 +100,7 @@ func enrollWarpMasque(ctx context.Context, deviceName string) (*warpMasqueConfig
 		return nil, fmt.Errorf("этап 2/4, кодирование публичного ключа MASQUE: %w", err)
 	}
 	enrollment := warpEnrollRequest{
-		Key:     base64.StdEncoding.EncodeToString(publicDER),
-		KeyType: "secp256r1",
-		TunType: "masque",
-		Name:    deviceName,
+		Key: base64.StdEncoding.EncodeToString(publicDER), KeyType: "secp256r1", TunType: "masque", Name: deviceName,
 	}
 	var enrolled warpAccountData
 	if err := warpAPIRequest(ctx, http.MethodPatch, warpAPIBaseURL+"/reg/"+registered.ID, registered.Token, enrollment, &enrolled); err != nil {
@@ -106,6 +110,10 @@ func enrollWarpMasque(ctx context.Context, deviceName string) (*warpMasqueConfig
 		return nil, errors.New("этап 2/4, включение MASQUE: Cloudflare не вернул адрес MASQUE")
 	}
 	logMasque("этап 2/4 завершён: Cloudflare принял ключ MASQUE; этап 3/4 — проверяем адреса и ключ сервера")
+	return buildEnrolledWarpConfig(registered, enrolled, privateDER)
+}
+
+func buildEnrolledWarpConfig(registered, enrolled warpAccountData, privateDER []byte) (*warpMasqueConfig, error) {
 	endpoint, err := endpointHost(enrolled.Config.Peers[0].Endpoint.V4)
 	if err != nil {
 		return nil, fmt.Errorf("этап 3/4, проверка адреса MASQUE: %w", err)

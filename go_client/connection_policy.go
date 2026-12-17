@@ -12,11 +12,11 @@ import (
 // candidate is accepted only after authenticated hello and transport negotiation.
 // There is one discovery attempt for the entire client, not one per worker.
 const (
-	connectionAttemptBudget        = 12
-	connectionVerifiedStartLimit   = 3
-	connectionAttemptPause         = 90 * time.Second
+	connectionAttemptBudget          = 12
+	connectionVerifiedStartLimit     = 3
+	connectionAttemptPause           = 90 * time.Second
 	connectionScreenOffStartupWindow = 2 * time.Minute
-	connectionStartSpacing         = 250 * time.Millisecond
+	connectionStartSpacing           = 250 * time.Millisecond
 )
 
 type connectionPolicy struct {
@@ -238,6 +238,10 @@ func (a *connectionPolicy) selectPathIndexLocked(paths []connectionPath, now tim
 	for i, p := range paths {
 		if !a.pathAllowed(p, now) || now.Before(a.excluded[p.key()]) {
 			continue
+		}
+		// Never stay pinned to TCP/TLS once a datagram UDP path becomes eligible again.
+		if !a.noUDP && p.kind() == "udp" {
+			return i
 		}
 		if index < 0 {
 			index = i

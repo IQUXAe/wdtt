@@ -159,6 +159,62 @@ func sessionTURNCandidatesWithPreference(
 // sessionTURNCandidatesForAttempt rotates only the first TURN candidate after
 // a relay accepted Allocate but failed the subsequent control registration.
 // The initial attempt keeps the historical endpoint order unchanged.
+func appendTURNEndpoint(result *[]turnEndpoint, seen map[string]struct{}, tp *TurnParams, endpoint turnEndpoint) {
+	if tp != nil {
+		if tp.Host != "" {
+			endpoint.Host = tp.Host
+		}
+		if tp.Port != "" {
+			endpoint.Port = tp.Port
+		}
+	}
+	if endpoint.Host == "" || endpoint.Port == "" {
+		return
+	}
+	key := endpoint.key()
+	if _, exists := seen[key]; exists {
+		return
+	}
+	seen[key] = struct{}{}
+	*result = append(*result, endpoint)
+}
+
+func appendLegacyUDPCandidates(rawURLs []string, selectedIndex int, tp *TurnParams, result *[]turnEndpoint, seen map[string]struct{}) {
+	for offset := 0; offset < len(rawURLs); offset++ {
+		idx := (selectedIndex + offset) % len(rawURLs)
+		if endpoint, err := legacyUDPEndpoint(rawURLs[idx]); err == nil {
+			appendTURNEndpoint(result, seen, tp, endpoint)
+		}
+	}
+}
+
+func appendStreamTURNCandidates(rawURLs []string, selectedIndex int, tp *TurnParams, tlsFirst bool, result *[]turnEndpoint, seen map[string]struct{}) {
+	if !tlsFirst {
+		for offset := 0; offset < len(rawURLs); offset++ {
+			idx := (selectedIndex + offset) % len(rawURLs)
+			if endpoint, err := parseTURNEndpoint(rawURLs[idx]); err == nil && endpoint.Transport != turnTransportUDP {
+				appendTURNEndpoint(result, seen, tp, endpoint)
+			}
+		}
+		return
+	}
+	// Try real-SNI TLS before TCP, then TCP fallback on UDP-marked URLs.
+	for _, transport := range []turnTransport{turnTransportTLS, turnTransportTCP} {
+		for offset := 0; offset < len(rawURLs); offset++ {
+			idx := (selectedIndex + offset) % len(rawURLs)
+			if endpoint, err := parseTURNEndpoint(rawURLs[idx]); err == nil && endpoint.Transport == transport {
+				appendTURNEndpoint(result, seen, tp, endpoint)
+			}
+		}
+	}
+	for offset := 0; offset < len(rawURLs); offset++ {
+		idx := (selectedIndex + offset) % len(rawURLs)
+		if endpoint, err := legacyTCPEndpoint(rawURLs[idx]); err == nil {
+			appendTURNEndpoint(result, seen, tp, endpoint)
+		}
+	}
+}
+
 func sessionTURNCandidatesForAttempt(
 	rawURLs []string,
 	sessionID int,
@@ -172,92 +228,15 @@ func sessionTURNCandidatesForAttempt(
 	if retryOffset < 0 {
 		retryOffset = 0
 	}
-	selectedIndex := (sessionID + retryOffset) % len(rawURLs)
-	if selectedIndex < 0 {
-		selectedIndex = 0
-	}
-
+	selectedIndex := max((sessionID+retryOffset)%len(rawURLs), 0)
 	result := make([]turnEndpoint, 0, len(rawURLs)+3)
 	seen := make(map[string]struct{})
-	add := func(endpoint turnEndpoint) {
-		if tp != nil {
-			if tp.Host != "" {
-				endpoint.Host = tp.Host
-			}
-			if tp.Port != "" {
-				endpoint.Port = tp.Port
-			}
-		}
-		if endpoint.Host == "" || endpoint.Port == "" {
-			return
-		}
-		key := endpoint.key()
-		if _, exists := seen[key]; exists {
-			return
-		}
-		seen[key] = struct{}{}
-		result = append(result, endpoint)
-	}
-
-	addLegacyUDP := func() {
-		if endpoint, err := legacyUDPEndpoint(rawURLs[selectedIndex]); err == nil {
-			add(endpoint)
-		}
-
-		for offset := 1; offset < len(rawURLs); offset++ {
-			idx := (selectedIndex + offset) % len(rawURLs)
-			if endpoint, err := legacyUDPEndpoint(rawURLs[idx]); err == nil {
-				add(endpoint)
-			}
-		}
-	}
-
-	addStreamCandidates := func(tlsFirst bool) {
-		if !tlsFirst {
-			for offset := 0; offset < len(rawURLs); offset++ {
-				idx := (selectedIndex + offset) % len(rawURLs)
-				endpoint, err := parseTURNEndpoint(rawURLs[idx])
-				if err != nil || endpoint.Transport == turnTransportUDP {
-					continue
-				}
-				add(endpoint)
-			}
-			return
-		}
-
-		// A restricted allow-list is most likely to accept the TLS endpoint:
-		// it uses the real TURN hostname supplied by VK as outer SNI.
-		for _, transport := range []turnTransport{turnTransportTLS, turnTransportTCP} {
-			for offset := 0; offset < len(rawURLs); offset++ {
-				idx := (selectedIndex + offset) % len(rawURLs)
-				endpoint, err := parseTURNEndpoint(rawURLs[idx])
-				if err != nil || endpoint.Transport != transport {
-					continue
-				}
-				add(endpoint)
-			}
-		}
-
-		// The upstream vk-turn-proxy uses TCP to the selected TURN address even
-		// when VK marks that URL as transport=udp. Keep this compatibility path
-		// behind stream preference so the normal UDP-first mode is untouched.
-		for offset := 0; offset < len(rawURLs); offset++ {
-			idx := (selectedIndex + offset) % len(rawURLs)
-			if endpoint, err := legacyTCPEndpoint(rawURLs[idx]); err == nil {
-				add(endpoint)
-			}
-		}
-	}
-
-	// The shared policy sets the order and needs every fallback candidate,
-	// including TCP at an address advertised by the provider as UDP-only.
 	if preferStream || (tp != nil && tp.Auto != nil) {
-		addStreamCandidates(true)
-		addLegacyUDP()
+		appendStreamTURNCandidates(rawURLs, selectedIndex, tp, true, &result, seen)
+		appendLegacyUDPCandidates(rawURLs, selectedIndex, tp, &result, seen)
 	} else {
-		addLegacyUDP()
-		addStreamCandidates(false)
+		appendLegacyUDPCandidates(rawURLs, selectedIndex, tp, &result, seen)
+		appendStreamTURNCandidates(rawURLs, selectedIndex, tp, false, &result, seen)
 	}
-
 	return result
 }

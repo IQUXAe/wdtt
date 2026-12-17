@@ -120,40 +120,46 @@ func connectWarpMasque(ctx context.Context, cfg *warpMasqueConfig, sni string, p
 	}
 	template := uritemplate.MustNew(warpConnectURI)
 	headers := http.Header{"User-Agent": []string{""}}
-
 	if protocol == warpMasqueHTTP2 {
-		endpoint := &net.TCPAddr{IP: net.ParseIP(cfg.EndpointH2V4), Port: 443}
-		outer := &warpMasqueOuter{}
-		transport := &http2.Transport{
-			DialTLSContext: func(dialCtx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
-				raw, err := (&net.Dialer{Timeout: warpConnectTimeout, KeepAlive: 30 * time.Second}).DialContext(dialCtx, network, endpoint.String())
-				if err != nil {
-					return nil, err
-				}
-				tlsConn := tls.Client(raw, tlsConfig.Clone())
-				if err := tlsConn.HandshakeContext(dialCtx); err != nil {
-					_ = raw.Close()
-					return nil, err
-				}
-				outer.h2RawConnLock.Lock()
-				outer.h2RawConn = tlsConn
-				outer.h2RawConnLock.Unlock()
-				return tlsConn, nil
-			},
-		}
-		outer.h2Transport = transport
-		h2Headers := headers.Clone()
-		h2Headers.Set("cf-connect-proto", "cf-connect-ip")
-		h2Headers.Set("pq-enabled", "false")
-		ipConn, _, err := connectip.DialH2(ctx, &http.Client{Transport: transport}, template, h2Headers)
-		if err != nil {
-			outer.close()
-			return nil, fmt.Errorf("CONNECT-IP HTTP/2: %w", err)
-		}
-		outer.ipConn = ipConn
-		return outer, nil
+		return connectWarpMasqueH2(ctx, cfg, tlsConfig, template, headers)
 	}
+	return connectWarpMasqueH3(ctx, cfg, tlsConfig, template, headers)
+}
 
+func connectWarpMasqueH2(ctx context.Context, cfg *warpMasqueConfig, tlsConfig *tls.Config, template *uritemplate.Template, headers http.Header) (*warpMasqueOuter, error) {
+	endpoint := &net.TCPAddr{IP: net.ParseIP(cfg.EndpointH2V4), Port: 443}
+	outer := &warpMasqueOuter{}
+	transport := &http2.Transport{
+		DialTLSContext: func(dialCtx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
+			raw, err := (&net.Dialer{Timeout: warpConnectTimeout, KeepAlive: 30 * time.Second}).DialContext(dialCtx, network, endpoint.String())
+			if err != nil {
+				return nil, err
+			}
+			tlsConn := tls.Client(raw, tlsConfig.Clone())
+			if err := tlsConn.HandshakeContext(dialCtx); err != nil {
+				_ = raw.Close()
+				return nil, err
+			}
+			outer.h2RawConnLock.Lock()
+			outer.h2RawConn = tlsConn
+			outer.h2RawConnLock.Unlock()
+			return tlsConn, nil
+		},
+	}
+	outer.h2Transport = transport
+	h2Headers := headers.Clone()
+	h2Headers.Set("cf-connect-proto", "cf-connect-ip")
+	h2Headers.Set("pq-enabled", "false")
+	ipConn, _, err := connectip.DialH2(ctx, &http.Client{Transport: transport}, template, h2Headers)
+	if err != nil {
+		outer.close()
+		return nil, fmt.Errorf("CONNECT-IP HTTP/2: %w", err)
+	}
+	outer.ipConn = ipConn
+	return outer, nil
+}
+
+func connectWarpMasqueH3(ctx context.Context, cfg *warpMasqueConfig, tlsConfig *tls.Config, template *uritemplate.Template, headers http.Header) (*warpMasqueOuter, error) {
 	endpoint := &net.UDPAddr{IP: net.ParseIP(cfg.EndpointV4), Port: 443}
 	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
 	if err != nil {
@@ -161,20 +167,13 @@ func connectWarpMasque(ctx context.Context, cfg *warpMasqueConfig, sni string, p
 	}
 	outer := &warpMasqueOuter{udpConn: udpConn}
 	qtr := &quic.Transport{Conn: udpConn, ConnectionIDLength: 20}
-	quicConn, err := qtr.Dial(ctx, endpoint, tlsConfig, &quic.Config{
-		EnableDatagrams: true,
-		KeepAlivePeriod: 20 * time.Second,
-	})
+	quicConn, err := qtr.Dial(ctx, endpoint, tlsConfig, &quic.Config{EnableDatagrams: true, KeepAlivePeriod: 20 * time.Second})
 	if err != nil {
 		outer.close()
 		return nil, fmt.Errorf("QUIC WARP: %w", err)
 	}
 	outer.quicConn = quicConn
-	h3Transport := &http3.Transport{
-		EnableDatagrams:    true,
-		AdditionalSettings: map[uint64]uint64{0x276: 1},
-		DisableCompression: true,
-	}
+	h3Transport := &http3.Transport{EnableDatagrams: true, AdditionalSettings: map[uint64]uint64{0x276: 1}, DisableCompression: true}
 	outer.h3Transport = h3Transport
 	ipConn, _, err := connectip.Dial(ctx, h3Transport.NewClientConn(quicConn), template, "cf-connect-ip", headers, true)
 	if err != nil {

@@ -4,6 +4,8 @@ import (
 	"log"
 	"sync/atomic"
 	"time"
+
+	"wdtt.local/proto"
 )
 
 func (d *Dispatcher) needsUserTrafficTimestamp() bool {
@@ -163,10 +165,13 @@ func (d *Dispatcher) claimStalledUserTraffic(now time.Time, timeout time.Duratio
 	return stalledFor, true
 }
 
-func minEligibleWorkerRTT(ws []*WorkerSlot, wakeGen uint64, sleeping bool) int64 {
+func minEligibleWorkerRTT(ws []*WorkerSlot, wakeGen uint64, sleeping bool, maxTier proto.PathTier) int64 {
 	var minRTT int64
 	for _, w := range ws {
 		if !workerEligibleForWakeGeneration(w, wakeGen, sleeping) {
+			continue
+		}
+		if proto.PathTierFromKind(w.pathKind) > maxTier {
 			continue
 		}
 		if rtt := w.LastRTTNs.Load(); rtt > 0 && (minRTT == 0 || rtt < minRTT) {
@@ -177,25 +182,14 @@ func minEligibleWorkerRTT(ws []*WorkerSlot, wakeGen uint64, sleeping bool) int64
 }
 
 func workerWithinFastRTT(w *WorkerSlot, minRTTNs int64) bool {
-	if minRTTNs <= 0 {
-		return true
-	}
-	rtt := w.LastRTTNs.Load()
-	if rtt <= 0 {
-		return true
-	}
-	limit := minRTTNs * 3
-	if pad := minRTTNs + int64(40*time.Millisecond); pad > limit {
-		limit = pad
-	}
-	return rtt <= limit
+	return proto.WithinFastRTT(w.LastRTTNs.Load(), minRTTNs)
 }
 
 func recordKeepaliveRTT(sentAt *atomic.Int64, slot *WorkerSlot) {
 	if sent := sentAt.Load(); sent > 0 && slot != nil {
 		rtt := time.Now().UnixNano() - sent
-		if rtt > 0 && rtt < int64(30*time.Second) {
-			slot.LastRTTNs.Store(rtt)
+		if updated := proto.SmoothRTTNs(slot.LastRTTNs.Load(), rtt); updated != slot.LastRTTNs.Load() {
+			slot.LastRTTNs.Store(updated)
 		}
 	}
 }

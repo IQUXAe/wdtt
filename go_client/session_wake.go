@@ -8,6 +8,68 @@ import (
 
 var errWorkerWakeReauthentication = errors.New("worker wake reauthentication")
 
+type wakeProbeTimers struct {
+	activeGeneration uint64
+	timeoutTimer     *time.Timer
+	retryTicker      *time.Ticker
+	timeoutCh        <-chan time.Time
+	retryCh          <-chan time.Time
+}
+
+func (p *wakeProbeTimers) stop() {
+	p.activeGeneration = 0
+	if p.timeoutTimer != nil {
+		if !p.timeoutTimer.Stop() {
+			select {
+			case <-p.timeoutTimer.C:
+			default:
+			}
+		}
+		p.timeoutTimer = nil
+	}
+	if p.retryTicker != nil {
+		p.retryTicker.Stop()
+		p.retryTicker = nil
+	}
+	p.timeoutCh = nil
+	p.retryCh = nil
+}
+
+func (p *wakeProbeTimers) start(slot *WorkerSlot, writeKeepalive func(time.Time) bool, generation uint64, timeout, retryInterval time.Duration) bool {
+	p.stop()
+	drainWakeAcks(slot)
+	p.activeGeneration = generation
+	if !writeKeepalive(time.Now()) {
+		return false
+	}
+	p.timeoutTimer = time.NewTimer(timeout)
+	p.timeoutCh = p.timeoutTimer.C
+	if retryInterval < timeout {
+		p.retryTicker = time.NewTicker(retryInterval)
+		p.retryCh = p.retryTicker.C
+	}
+	return true
+}
+
+func drainWakeAcks(slot *WorkerSlot) {
+	if slot.WakeAckCh == nil {
+		return
+	}
+	for {
+		select {
+		case <-slot.WakeAckCh:
+		default:
+			return
+		}
+	}
+}
+
+func expireWakeProbe(onExpired func(uint64), generation uint64) {
+	if generation != 0 && onExpired != nil {
+		onExpired(generation)
+	}
+}
+
 func runWorkerWakeProbeLoop(
 	ctx context.Context,
 	slot *WorkerSlot,
@@ -25,119 +87,52 @@ func runWorkerWakeProbeLoop(
 	if retryInterval <= 0 || retryInterval >= timeout {
 		retryInterval = timeout
 	}
-
-	var activeGeneration uint64
-	var timeoutTimer *time.Timer
-	var retryTicker *time.Ticker
-	var timeoutCh <-chan time.Time
-	var retryCh <-chan time.Time
-	stopProbe := func() {
-		activeGeneration = 0
-		if timeoutTimer != nil {
-			if !timeoutTimer.Stop() {
-				select {
-				case <-timeoutTimer.C:
-				default:
-				}
-			}
-			timeoutTimer = nil
-		}
-		if retryTicker != nil {
-			retryTicker.Stop()
-			retryTicker = nil
-		}
-		timeoutCh = nil
-		retryCh = nil
-	}
-	drainAcks := func() {
-		if slot.WakeAckCh == nil {
-			return
-		}
-		for {
-			select {
-			case <-slot.WakeAckCh:
-			default:
-				return
-			}
-		}
-	}
-	startProbe := func(generation uint64) bool {
-		stopProbe()
-		drainAcks()
-		activeGeneration = generation
-		if !writeKeepalive(time.Now()) {
-			return false
-		}
-		timeoutTimer = time.NewTimer(timeout)
-		timeoutCh = timeoutTimer.C
-		if retryInterval < timeout {
-			retryTicker = time.NewTicker(retryInterval)
-			retryCh = retryTicker.C
-		}
-		return true
-	}
-
-	defer stopProbe()
+	var probes wakeProbeTimers
+	defer probes.stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-slot.SleepCh:
-			// A wake probe is meaningful only while the device remains awake.
-			// Cancelling it here prevents an intentional second sleep from being
-			// misclassified as a dead transport path.
-			stopProbe()
-			drainAcks()
+			// A wake probe is meaningful only while awake; cancel on sleep.
+			probes.stop()
+			drainWakeAcks(slot)
 		case generation := <-slot.WakeCh:
 			if generation == 0 || slot.WakeVerifiedGeneration.Load() >= generation {
 				continue
 			}
-			if !slot.KeepaliveReplySeen.Load() {
-				// Without an observed pong, an idle server cannot prove this socket
-				// on wake. Reauthenticate just this worker; the new hello OK
-				// response verifies its replacement without a keepalive deadlock.
-				if onExpired != nil {
-					onExpired(generation)
-				}
-				return
-			}
-			if !startProbe(generation) {
-				if onExpired != nil {
-					onExpired(generation)
-				}
+			if !slot.KeepaliveReplySeen.Load() || !probes.start(slot, writeKeepalive, generation, timeout, retryInterval) {
+				expireWakeProbe(onExpired, generation)
 				return
 			}
 		case generation := <-slot.WakeAckCh:
-			if activeGeneration != 0 && generation >= activeGeneration {
-				stopProbe()
+			if probes.activeGeneration != 0 && generation >= probes.activeGeneration {
+				probes.stop()
 			}
-		case now := <-retryCh:
-			if activeGeneration != 0 && !writeKeepalive(now) {
-				generation := activeGeneration
-				if onExpired != nil {
-					onExpired(generation)
-				}
+		case now := <-probes.retryCh:
+			if probes.activeGeneration != 0 && !writeKeepalive(now) {
+				expireWakeProbe(onExpired, probes.activeGeneration)
 				return
 			}
-		case <-timeoutCh:
-			generation := activeGeneration
-			// If the final pong and the timeout became ready together, prefer the
-			// pong. Otherwise select could randomly discard a transport that did
-			// answer within the probe window.
-			if slot.WakeAckCh != nil {
-				select {
-				case acknowledged := <-slot.WakeAckCh:
-					if generation != 0 && acknowledged >= generation {
-						stopProbe()
-						continue
-					}
-				default:
-				}
+		case <-probes.timeoutCh:
+			if wakeAckReady(slot, probes.activeGeneration) {
+				probes.stop()
+				continue
 			}
-			if generation != 0 && onExpired != nil {
-				onExpired(generation)
-			}
+			expireWakeProbe(onExpired, probes.activeGeneration)
 			return
 		}
+	}
+}
+
+func wakeAckReady(slot *WorkerSlot, generation uint64) bool {
+	if slot.WakeAckCh == nil || generation == 0 {
+		return false
+	}
+	select {
+	case acknowledged := <-slot.WakeAckCh:
+		return acknowledged >= generation
+	default:
+		return false
 	}
 }

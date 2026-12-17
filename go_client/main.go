@@ -32,7 +32,7 @@ func main() {
 	lifecycle := newTransportLifecycle()
 	startupConfigCh := make(chan nativeStartupConfigResult, 1)
 	lifecycle.startStdinControlLoop(cancel, startupConfigCh)
-	go monitorParentProcess(ctx)
+	go monitorParentProcess(ctx, cancel)
 
 	opts := parseClientCLIOptions()
 	setupGlobalResolver()
@@ -89,15 +89,7 @@ func runClientRuntime(
 	profile proto.ClientProfile,
 	obfsKey []byte,
 ) {
-	normalizedTurnSNI, turnSNIErr := normalizeTURNFrontSNI(opts.turnSNI)
-	if turnSNIErr != nil {
-		log.Fatalf("[КЛИЕНТ] Некорректный TURN SNI: %v", turnSNIErr)
-	}
-	if err := validateTransportExperiment(opts.experiment); err != nil {
-		log.Fatal(err)
-	}
-	logConnectionBanner(opts.turnStreamFirst, normalizedTurnSNI)
-
+	normalizedTurnSNI := mustValidateRuntimeOptions(opts)
 	cleanPeerAddr := net.JoinHostPort(profile.Host, strconv.Itoa(profile.Port))
 	peerEndpoint, err := parsePeerEndpoint(cleanPeerAddr)
 	if err != nil {
@@ -110,12 +102,40 @@ func runClientRuntime(
 		}
 		log.Fatalf("[КЛИЕНТ] Не удалось определить адрес сервера: %v", err)
 	}
-
-	masqueManager := initMasqueManager(ctx, opts, normalizedTurnSNI)
-	if masqueManager != nil {
+	if masqueManager := initMasqueManager(ctx, opts, normalizedTurnSNI); masqueManager != nil {
 		defer masqueManager.Close()
+		runClientWorkers(ctx, cancel, lifecycle, opts, secrets, profile, obfsKey, normalizedTurnSNI, masqueManager, cleanPeerAddr, peerEndpoint, peer)
+		return
 	}
+	runClientWorkers(ctx, cancel, lifecycle, opts, secrets, profile, obfsKey, normalizedTurnSNI, nil, cleanPeerAddr, peerEndpoint, peer)
+}
 
+func mustValidateRuntimeOptions(opts clientCLIOptions) string {
+	normalizedTurnSNI, turnSNIErr := normalizeTURNFrontSNI(opts.turnSNI)
+	if turnSNIErr != nil {
+		log.Fatalf("[КЛИЕНТ] Некорректный TURN SNI: %v", turnSNIErr)
+	}
+	if err := validateTransportExperiment(opts.experiment); err != nil {
+		log.Fatal(err)
+	}
+	logConnectionBanner(opts.turnStreamFirst, normalizedTurnSNI)
+	return normalizedTurnSNI
+}
+
+func runClientWorkers(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	lifecycle *transportLifecycle,
+	opts clientCLIOptions,
+	secrets nativeStartupSecrets,
+	profile proto.ClientProfile,
+	obfsKey []byte,
+	normalizedTurnSNI string,
+	masqueManager *warpMasqueManager,
+	cleanPeerAddr string,
+	peerEndpoint peerEndpoint,
+	peer *net.UDPAddr,
+) {
 	tp := buildTurnParams(lifecycle, opts, normalizedTurnSNI, masqueManager, obfsKey, peerEndpoint, peer)
 	localConn := bindLocalRelaySocket(ctx, opts.listen)
 	defer localConn.Close()
@@ -123,16 +143,12 @@ func runClientRuntime(
 	if localPort == "" {
 		localPort = "9000"
 	}
-
 	wgConf := proto.BuildWireGuardConfig(profile, localPort)
 	logClientSummary(opts, profile, cleanPeerAddr, peer)
 
 	stats := NewStats()
 	shutdownCh := make(chan struct{})
-	go func() {
-		<-ctx.Done()
-		close(shutdownCh)
-	}()
+	go func() { <-ctx.Done(); close(shutdownCh) }()
 	go stats.RunLoop(shutdownCh)
 
 	disp := newClientDispatcher(ctx, lifecycle, localConn, stats, opts.experiment, opts.clientMode)

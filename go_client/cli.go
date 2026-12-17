@@ -260,7 +260,7 @@ func runLocalProxyMode(
 	}
 }
 
-func monitorParentProcess(ctx context.Context) {
+func monitorParentProcess(ctx context.Context, cancel context.CancelFunc) {
 	ppid := os.Getppid()
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -270,6 +270,12 @@ func monitorParentProcess(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if os.Getppid() != ppid {
+				cancel()
+				select {
+				case <-ctx.Done():
+				case <-time.After(1250 * time.Millisecond):
+				}
+				time.Sleep(1250 * time.Millisecond)
 				os.Exit(0)
 			}
 		}

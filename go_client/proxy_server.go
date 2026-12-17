@@ -54,6 +54,13 @@ func (connection *bufferedProxyConn) Read(buffer []byte) (int, error) {
 	return connection.reader.Read(buffer)
 }
 
+func (connection *bufferedProxyConn) CloseWrite() error {
+	if closer, ok := connection.Conn.(interface{ CloseWrite() error }); ok {
+		return closer.CloseWrite()
+	}
+	return nil
+}
+
 func validateProxyListenAddresses(
 	values []string,
 	allowedCIDR string,
@@ -92,6 +99,75 @@ func validateProxyListenAddresses(
 	return addresses, policies, nil
 }
 
+func openProxyListeners(addresses []string, policies []proxyAccessPolicy) ([]proxyListener, []string, error) {
+	listeners := make([]proxyListener, 0, len(addresses))
+	readyAddresses := make([]string, 0, len(addresses))
+	for index, address := range addresses {
+		listener, listenErr := net.Listen("tcp4", address)
+		if listenErr != nil {
+			for _, opened := range listeners {
+				_ = opened.listener.Close()
+			}
+			return nil, nil, &proxyListenError{Address: address, Err: listenErr}
+		}
+		listeners = append(listeners, proxyListener{listener: listener, access: policies[index]})
+		readyAddresses = append(readyAddresses, listener.Addr().String())
+	}
+	return listeners, readyAddresses, nil
+}
+
+func acceptProxyListenerLoop(
+	serverCtx context.Context,
+	opened proxyListener,
+	mode string,
+	dialer socks5Dialer,
+	authEnabled bool,
+	username string,
+	password string,
+	udpEnabled bool,
+	clientSlots chan struct{},
+	errorsCh chan<- error,
+	clients *sync.WaitGroup,
+) {
+	for {
+		client, acceptErr := opened.listener.Accept()
+		if acceptErr != nil {
+			if serverCtx.Err() == nil && !errors.Is(acceptErr, net.ErrClosed) {
+				select {
+				case errorsCh <- fmt.Errorf("приём клиента прокси: %w", acceptErr):
+				default:
+				}
+			}
+			return
+		}
+		select {
+		case clientSlots <- struct{}{}:
+		default:
+			_ = client.Close()
+			continue
+		}
+		clients.Add(1)
+		go func() {
+			defer clients.Done()
+			defer func() { <-clientSlots }()
+			defer client.Close()
+			stopClosingClient := context.AfterFunc(serverCtx, func() { _ = client.Close() })
+			defer stopClosingClient()
+			_ = serveUnifiedProxyClient(serverCtx, mode, client, opened.access, dialer, authEnabled, username, password, udpEnabled)
+		}()
+	}
+}
+
+func validateProxyModeAndAuth(mode string, authEnabled bool, username, password string) error {
+	if mode != "socks5" && mode != "http" && mode != "auto" {
+		return fmt.Errorf("неподдерживаемый режим прокси: %s", mode)
+	}
+	if authEnabled && (username == "" || password == "" || len(username) > 255 || len(password) > 255) {
+		return fmt.Errorf("для аутентификации прокси нужны логин и пароль длиной до 255 байт")
+	}
+	return nil
+}
+
 // runUnifiedProxyServer owns every local listener for one WDTT userspace tunnel.
 // The semaphore is intentionally shared by all addresses and protocols so the
 // Auto + Both combination cannot multiply the client limit.
@@ -107,103 +183,40 @@ func runUnifiedProxyServer(
 	allowedCIDR string,
 	onReady func([]string),
 ) error {
-	if mode != "socks5" && mode != "http" && mode != "auto" {
-		return fmt.Errorf("неподдерживаемый режим прокси: %s", mode)
+	if err := validateProxyModeAndAuth(mode, authEnabled, username, password); err != nil {
+		return err
 	}
-	if authEnabled && (username == "" || password == "" || len(username) > 255 || len(password) > 255) {
-		return fmt.Errorf("для аутентификации прокси нужны логин и пароль длиной до 255 байт")
-	}
-	addresses, policies, err := validateProxyListenAddresses(
-		listenAddresses,
-		allowedCIDR,
-		authEnabled,
-	)
+	addresses, policies, err := validateProxyListenAddresses(listenAddresses, allowedCIDR, authEnabled)
 	if err != nil {
 		return err
 	}
-
+	listeners, readyAddresses, err := openProxyListeners(addresses, policies)
+	if err != nil {
+		return err
+	}
 	serverCtx, cancelServer := context.WithCancel(ctx)
 	defer cancelServer()
-	listeners := make([]proxyListener, 0, len(addresses))
-	for index, address := range addresses {
-		listener, listenErr := net.Listen("tcp4", address)
-		if listenErr != nil {
-			for _, opened := range listeners {
-				_ = opened.listener.Close()
-			}
-			return &proxyListenError{Address: address, Err: listenErr}
-		}
-		listeners = append(listeners, proxyListener{listener: listener, access: policies[index]})
-	}
-	defer func() {
+	closeAll := func() {
 		for _, opened := range listeners {
 			_ = opened.listener.Close()
 		}
-	}()
-	go func() {
-		<-serverCtx.Done()
-		for _, opened := range listeners {
-			_ = opened.listener.Close()
-		}
-	}()
-
-	readyAddresses := make([]string, 0, len(listeners))
-	for _, opened := range listeners {
-		readyAddresses = append(readyAddresses, opened.listener.Addr().String())
 	}
+	defer closeAll()
+	go func() { <-serverCtx.Done(); closeAll() }()
 	if onReady != nil {
 		onReady(readyAddresses)
 	}
-
 	clientSlots := make(chan struct{}, proxyMaxClients)
 	errorsCh := make(chan error, len(listeners))
-	var accepts sync.WaitGroup
-	var clients sync.WaitGroup
+	var accepts, clients sync.WaitGroup
 	for _, opened := range listeners {
 		opened := opened
 		accepts.Add(1)
 		go func() {
 			defer accepts.Done()
-			for {
-				client, acceptErr := opened.listener.Accept()
-				if acceptErr != nil {
-					if serverCtx.Err() == nil && !errors.Is(acceptErr, net.ErrClosed) {
-						select {
-						case errorsCh <- fmt.Errorf("приём клиента прокси: %w", acceptErr):
-						default:
-						}
-					}
-					return
-				}
-				select {
-				case clientSlots <- struct{}{}:
-				default:
-					_ = client.Close()
-					continue
-				}
-				clients.Add(1)
-				go func() {
-					defer clients.Done()
-					defer func() { <-clientSlots }()
-					defer client.Close()
-					stopClosingClient := context.AfterFunc(serverCtx, func() { _ = client.Close() })
-					defer stopClosingClient()
-					_ = serveUnifiedProxyClient(
-						serverCtx,
-						mode,
-						client,
-						opened.access,
-						dialer,
-						authEnabled,
-						username,
-						password,
-						udpEnabled,
-					)
-				}()
-			}
+			acceptProxyListenerLoop(serverCtx, opened, mode, dialer, authEnabled, username, password, udpEnabled, clientSlots, errorsCh, &clients)
 		}()
 	}
-
 	select {
 	case <-ctx.Done():
 		cancelServer()

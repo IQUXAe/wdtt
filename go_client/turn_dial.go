@@ -97,34 +97,28 @@ func turnPathSNI(endpoint turnEndpoint, frontSNI string, rtMode bool) string {
 	return "без SNI"
 }
 
-func openTURNAllocation(
+func dialTURNTransportConn(
 	ctx context.Context,
 	endpoint turnEndpoint,
-	peer *net.UDPAddr,
-	creds *Credentials,
-	sessionID int,
 	frontSNI string,
 	splitTCPFirstWrite bool,
-) (*turn.Client, net.PacketConn, error) {
+) (net.PacketConn, batchWriteController, error) {
 	turnAddr := endpoint.address()
-
-	var turnConn net.PacketConn
 	switch endpoint.Transport {
 	case turnTransportUDP:
-		dialer := &net.Dialer{Timeout: 6 * time.Second}
-		raw, err := dialer.DialContext(ctx, "udp", turnAddr)
+		raw, err := (&net.Dialer{Timeout: 6 * time.Second}).DialContext(ctx, "udp", turnAddr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("TURN UDP подключение %s: %w", turnAddr, err)
 		}
 		c := raw.(*net.UDPConn)
 		_ = c.SetReadBuffer(socketBufSize)
 		_ = c.SetWriteBuffer(socketBufSize)
-		turnConn = newConnectedUDPConn(c)
+		uc := newConnectedUDPConn(c)
+		return uc, uc, nil
 	case turnTransportTCP:
 		dialCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
-		dialer := &net.Dialer{Timeout: 6 * time.Second, KeepAlive: 30 * time.Second}
-		rawConn, err := dialer.DialContext(dialCtx, "tcp", turnAddr)
+		rawConn, err := (&net.Dialer{Timeout: 6 * time.Second, KeepAlive: 30 * time.Second}).DialContext(dialCtx, "tcp", turnAddr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("TURN TCP подключение %s: %w", turnAddr, err)
 		}
@@ -132,7 +126,7 @@ func openTURNAllocation(
 		if splitTCPFirstWrite {
 			conn = &splitFirstWriteConn{Conn: rawConn, splitAt: 6, delay: 20 * time.Millisecond}
 		}
-		turnConn = turn.NewSTUNConn(conn)
+		return turn.NewSTUNConn(conn), nil, nil
 	case turnTransportTLS:
 		dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
@@ -144,14 +138,35 @@ func openTURNAllocation(
 		if err != nil {
 			return nil, nil, fmt.Errorf("TURN TLS подключение %s: %w", turnAddr, err)
 		}
-		turnConn = turn.NewSTUNConn(conn)
+		return turn.NewSTUNConn(conn), nil, nil
 	default:
 		return nil, nil, fmt.Errorf("неподдерживаемый TURN transport: %s", endpoint.Transport)
 	}
+}
 
+func openTURNAllocation(
+	ctx context.Context,
+	endpoint turnEndpoint,
+	peer *net.UDPAddr,
+	creds *Credentials,
+	sessionID int,
+	frontSNI string,
+	splitTCPFirstWrite bool,
+) (*turn.Client, net.PacketConn, error) {
+	turnConn, batcher, err := dialTURNTransportConn(ctx, endpoint, frontSNI, splitTCPFirstWrite)
+	if err != nil {
+		return nil, nil, err
+	}
 	stop := context.AfterFunc(ctx, func() { _ = turnConn.Close() })
 	defer stop()
-	return allocateTURNOnConn(endpoint, peer, creds, turnConn)
+	tc, relay, err := allocateTURNOnConn(endpoint, peer, creds, turnConn)
+	if err != nil {
+		return nil, nil, err
+	}
+	if batcher != nil {
+		relay = &batchControlPacketConn{PacketConn: relay, batcher: batcher}
+	}
+	return tc, relay, nil
 }
 
 func allocateTURNOnConn(

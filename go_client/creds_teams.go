@@ -127,6 +127,33 @@ func teamsNumber(value map[string]json.RawMessage, key string) int {
 	return n
 }
 
+func teamsFetchedResult(c TurnCredentials, now time.Time) fetchedTurnCredentials {
+	return fetchedTurnCredentials{
+		Username: c.Username, Password: c.Password,
+		ServerAddrs: cloneStringSlice(c.ServerAddrs), Lifetime: c.ExpiresAt.Sub(now), Provider: "vk-teams",
+	}
+}
+
+func (p *teamsProvider) persistRetryPause(d *teamsDisk, g *teamsGuest, err error) error {
+	var failure *teamsFailure
+	if !errors.As(err, &failure) || !teamsCanRetry(err) {
+		return err
+	}
+	g.Pending = ""
+	wait := max(teamsRetryDelay(err), 30*time.Second)
+	if failure.Code == "LIMIT" && len(d.Attempts) >= 40 {
+		if remaining := d.Attempts[0].Add(10 * time.Minute).Sub(p.now()); remaining > wait {
+			wait = remaining
+		}
+	}
+	d.PauseUntil = p.now().Add(wait)
+	d.PauseStage, d.PauseCode = failure.Stage, failure.Code
+	if saveErr := p.save(*d); saveErr != nil {
+		return saveErr
+	}
+	return &teamsDeferredFailure{failure, wait}
+}
+
 func (p *teamsProvider) fetch(ctx context.Context, group int) (fetchedTurnCredentials, error) {
 	if group < 0 || group > 15 {
 		return fetchedTurnCredentials{}, &teamsFailure{"group", "RESPONSE"}
@@ -150,8 +177,7 @@ func (p *teamsProvider) fetch(ctx context.Context, group int) (fetchedTurnCreden
 	g := d.Groups[group]
 	if g != nil && g.Credentials.Username != "" && now.Add(time.Minute).Before(g.Credentials.ExpiresAt) {
 		log.Printf("[ВК Teams] Группа %d: сохранённый гостевой доступ", group)
-		c := g.Credentials
-		return fetchedTurnCredentials{Username: c.Username, Password: c.Password, ServerAddrs: cloneStringSlice(c.ServerAddrs), Lifetime: c.ExpiresAt.Sub(now), Provider: "vk-teams"}, nil
+		return teamsFetchedResult(g.Credentials, now), nil
 	}
 	if now.Before(d.PauseUntil) {
 		stage, code := d.PauseStage, d.PauseCode
@@ -170,40 +196,24 @@ func (p *teamsProvider) fetch(ctx context.Context, group int) (fetchedTurnCreden
 		g = &teamsGuest{Device: uuid.NewString(), Conversation: uuid.NewString()}
 		d.Groups[group] = g
 	}
-	err = p.advance(ctx, &d, g)
+	if err = p.advanceWithSessionRetry(ctx, &d, g); err != nil {
+		return fetchedTurnCredentials{}, p.persistRetryPause(&d, g, err)
+	}
+	return teamsFetchedResult(g.Credentials, p.now()), nil
+}
+
+func (p *teamsProvider) advanceWithSessionRetry(ctx context.Context, d *teamsDisk, g *teamsGuest) error {
+	err := p.advance(ctx, d, g)
 	var sessionFailure *teamsFailure
 	if errors.As(err, &sessionFailure) && sessionFailure.Stage == "call" && sessionFailure.Code == "API_102" {
 		g.Session, g.Pending = "", ""
-		if saveErr := p.save(d); saveErr != nil {
-			return fetchedTurnCredentials{}, saveErr
+		if saveErr := p.save(*d); saveErr != nil {
+			return saveErr
 		}
 		log.Print("[ВК Teams] Сессия сервиса звонков истекла; однократно обновляем её с сохранённым гостевым доступом")
-		err = p.advance(ctx, &d, g)
+		return p.advance(ctx, d, g)
 	}
-	if err != nil {
-		var failure *teamsFailure
-		if errors.As(err, &failure) && teamsCanRetry(err) {
-			g.Pending = ""
-			wait := teamsRetryDelay(err)
-			if wait < 30*time.Second {
-				wait = 30 * time.Second
-			}
-			if failure.Code == "LIMIT" && len(d.Attempts) >= 40 {
-				if remaining := d.Attempts[0].Add(10 * time.Minute).Sub(p.now()); remaining > wait {
-					wait = remaining
-				}
-			}
-			d.PauseUntil = p.now().Add(wait)
-			d.PauseStage, d.PauseCode = failure.Stage, failure.Code
-			if saveErr := p.save(d); saveErr != nil {
-				return fetchedTurnCredentials{}, saveErr
-			}
-			err = &teamsDeferredFailure{failure, wait}
-		}
-		return fetchedTurnCredentials{}, err
-	}
-	c := g.Credentials
-	return fetchedTurnCredentials{Username: c.Username, Password: c.Password, ServerAddrs: cloneStringSlice(c.ServerAddrs), Lifetime: c.ExpiresAt.Sub(p.now()), Provider: "vk-teams"}, nil
+	return err
 }
 
 func (p *teamsProvider) rejectCredentials(ctx context.Context, group int, user, pass string) error {
@@ -271,29 +281,29 @@ func reportTeamsFailure(err error, group int) {
 	fmt.Printf("%s|%s|%s|%d\n", prefix, failure.Code, failure.Stage, group)
 }
 
-func (p *teamsProvider) advance(ctx context.Context, d *teamsDisk, g *teamsGuest) error {
-	jsonPost := func(stage, path string, value any, aim string) (map[string]json.RawMessage, error) {
-		raw, _ := json.Marshal(value)
-		r, _, err := p.post(ctx, teamsAPI+path, "application/json", raw, aim)
-		return r, teamsStageError(stage, err)
-	}
-	formPost := func(stage, target string, value url.Values) (map[string]json.RawMessage, time.Time, error) {
-		r, date, err := p.post(ctx, target, "application/x-www-form-urlencoded", []byte(value.Encode()), "")
-		return r, date, teamsStageError(stage, err)
-	}
-	requestID := func() string { return uuid.NewString() }
+func (p *teamsProvider) postJSONStage(ctx context.Context, stage, path string, value any, aim string) (map[string]json.RawMessage, error) {
+	raw, _ := json.Marshal(value)
+	r, _, err := p.post(ctx, teamsAPI+path, "application/json", raw, aim)
+	return r, teamsStageError(stage, err)
+}
+
+func (p *teamsProvider) postFormStage(ctx context.Context, stage, target string, value url.Values) (map[string]json.RawMessage, time.Time, error) {
+	r, date, err := p.post(ctx, target, "application/x-www-form-urlencoded", []byte(value.Encode()), "")
+	return r, date, teamsStageError(stage, err)
+}
+
+func (p *teamsProvider) ensureGuestAndAIM(ctx context.Context, d *teamsDisk, g *teamsGuest) error {
 	if g.Token == "" {
 		if err := p.reserve(ctx, d, g, "guest"); err != nil {
 			return err
 		}
 		log.Print("[ВК Teams] Получение гостевого доступа")
-		r, err := jsonPost("guest", "rapi/auth/guest", map[string]any{"reqId": requestID(), "params": map[string]any{"name": "Guest", "scopes": []string{"calls/probe"}}}, "")
+		r, err := p.postJSONStage(ctx, "guest", "rapi/auth/guest", map[string]any{"reqId": uuid.NewString(), "params": map[string]any{"name": "Guest", "scopes": []string{"calls/probe"}}}, "")
 		if err != nil {
 			return err
 		}
 		r = teamsObject(r, "results")
-		g.Token = teamsString(r, "token")
-		g.SN = teamsString(r, "sn")
+		g.Token, g.SN = teamsString(r, "token"), teamsString(r, "sn")
 		if g.Token == "" || g.SN == "" {
 			return &teamsFailure{"guest", "RESPONSE"}
 		}
@@ -303,21 +313,25 @@ func (p *teamsProvider) advance(ctx context.Context, d *teamsDisk, g *teamsGuest
 		}
 	}
 	if g.AIM == "" {
-		r, _, err := formPost("session", teamsAPI+"wim/aim/startSession", url.Values{"ts": {strconv.FormatInt(p.now().Unix(), 10)}, "a": {g.Token}, "userSn": {g.SN}, "k": {"ic1zmlWFTdkiTnkL"}, "view": {"online"}, "clientName": {"webVKTeams"}, "language": {"en-US"}, "deviceId": {g.Device}, "sessionTimeout": {"2592000"}, "assertCaps": {"094613584C7F11D18222444553540000,0946135C4C7F11D18222444553540000"}, "events": {"myInfo,presence,webrtcMsg"}})
+		r, _, err := p.postFormStage(ctx, "session", teamsAPI+"wim/aim/startSession", url.Values{"ts": {strconv.FormatInt(p.now().Unix(), 10)}, "a": {g.Token}, "userSn": {g.SN}, "k": {"ic1zmlWFTdkiTnkL"}, "view": {"online"}, "clientName": {"webVKTeams"}, "language": {"en-US"}, "deviceId": {g.Device}, "sessionTimeout": {"2592000"}, "assertCaps": {"094613584C7F11D18222444553540000,0946135C4C7F11D18222444553540000"}, "events": {"myInfo,presence,webrtcMsg"}})
 		if err != nil {
 			return err
 		}
-		r = teamsObject(teamsObject(r, "response"), "data")
-		g.AIM = teamsString(r, "aimsid")
+		g.AIM = teamsString(teamsObject(teamsObject(r, "response"), "data"), "aimsid")
 		if g.AIM == "" {
 			return &teamsFailure{"session", "RESPONSE"}
 		}
-		if err = p.save(*d); err != nil {
-			return err
-		}
+		return p.save(*d)
+	}
+	return nil
+}
+
+func (p *teamsProvider) advance(ctx context.Context, d *teamsDisk, g *teamsGuest) error {
+	if err := p.ensureGuestAndAIM(ctx, d, g); err != nil {
+		return err
 	}
 	if g.CallToken == "" {
-		r, err := jsonPost("token", "rapi/okcalls/getAuthToken", map[string]any{"reqId": requestID(), "aimsid": g.AIM}, g.AIM)
+		r, err := p.postJSONStage(ctx, "token", "rapi/okcalls/getAuthToken", map[string]any{"reqId": uuid.NewString(), "aimsid": g.AIM}, g.AIM)
 		if err != nil {
 			return err
 		}
@@ -331,7 +345,7 @@ func (p *teamsProvider) advance(ctx context.Context, d *teamsDisk, g *teamsGuest
 	}
 	if g.Session == "" {
 		data, _ := json.Marshal(map[string]any{"version": 3, "device_id": g.Device, "client_version": "1.1", "client_type": "SDK_JS", "auth_token": g.CallToken})
-		r, _, err := formPost("login", teamsCallsAPI, url.Values{"method": {"auth.anonymLogin"}, "application_key": {teamsApplicationKey}, "format": {"JSON"}, "session_data": {string(data)}})
+		r, _, err := p.postFormStage(ctx, "login", teamsCallsAPI, url.Values{"method": {"auth.anonymLogin"}, "application_key": {teamsApplicationKey}, "format": {"JSON"}, "session_data": {string(data)}})
 		if err != nil {
 			return err
 		}
@@ -346,7 +360,7 @@ func (p *teamsProvider) advance(ctx context.Context, d *teamsDisk, g *teamsGuest
 	if err := p.reserve(ctx, d, g, "call"); err != nil {
 		return err
 	}
-	r, date, err := formPost("call", teamsCallsAPI, url.Values{"method": {"vchat.startConversation"}, "application_key": {teamsApplicationKey}, "format": {"JSON"}, "session_key": {g.Session}, "anonymToken": {g.CallToken}, "conversationId": {g.Conversation}, "isVideo": {"false"}, "protocolVersion": {"6"}, "createJoinLink": {"true"}})
+	r, date, err := p.postFormStage(ctx, "call", teamsCallsAPI, url.Values{"method": {"vchat.startConversation"}, "application_key": {teamsApplicationKey}, "format": {"JSON"}, "session_key": {g.Session}, "anonymToken": {g.CallToken}, "conversationId": {g.Conversation}, "isVideo": {"false"}, "protocolVersion": {"6"}, "createJoinLink": {"true"}})
 	if err != nil {
 		return err
 	}
@@ -354,8 +368,7 @@ func (p *teamsProvider) advance(ctx context.Context, d *teamsDisk, g *teamsGuest
 	if err != nil {
 		return err
 	}
-	g.Credentials = c
-	g.Pending = ""
+	g.Credentials, g.Pending = c, ""
 	if err = p.save(*d); err != nil {
 		return err
 	}
