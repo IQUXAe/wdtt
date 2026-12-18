@@ -12,7 +12,7 @@ import (
 )
 
 // This fingerprint is deliberately conservative. If another manager changes
-// interfaces, routes or firewall while WDTT runs, never disable its forwarding.
+// interfaces, routes or firewall while Cake runs, never disable its forwarding.
 func (system serverNetwork) foreignNetworkFingerprint(backend string) (string, error) {
 	var values []string
 	interfaces, err := system.interfaces()
@@ -20,7 +20,7 @@ func (system serverNetwork) foreignNetworkFingerprint(backend string) (string, e
 		return "", err
 	}
 	for _, iface := range interfaces {
-		if iface.name != wgIfaceName {
+		if iface.name != cakeIfaceName {
 			values = append(values, fmt.Sprintf("%d:%s", iface.index, iface.name))
 		}
 	}
@@ -29,7 +29,7 @@ func (system serverNetwork) foreignNetworkFingerprint(backend string) (string, e
 		return "", err
 	}
 	for _, line := range strings.Split(routes, "\n") {
-		if !strings.Contains(" "+line+" ", " dev "+wgIfaceName+" ") {
+		if !strings.Contains(" "+line+" ", " dev "+cakeIfaceName+" ") {
 			values = append(values, line)
 		}
 	}
@@ -67,10 +67,10 @@ func (system serverNetwork) foreignFirewallFingerprint(backend string) ([]string
 		return nil, err
 	}
 	for _, object := range state {
-		if object.Rule != nil && object.Rule.Comment == serverFirewallComment && object.Rule.Table == "wdtt" {
+		if object.Rule != nil && object.Rule.Comment == serverFirewallComment && object.Rule.Table == "cake" {
 			continue
 		}
-		if (object.Table != nil && object.Table.Name == "wdtt") || (object.Chain != nil && object.Chain.Table == "wdtt") {
+		if (object.Table != nil && object.Table.Name == "cake") || (object.Chain != nil && object.Chain.Table == "cake") {
 			continue
 		}
 		data, err := json.Marshal(object)
@@ -113,10 +113,10 @@ func (system serverNetwork) cleanupFirewallLease(state *serverNetworkLease) erro
 			continue
 		}
 		for _, object := range objects {
-			if r := object.Rule; r != nil && r.Table == "wdtt" && r.Comment == serverFirewallComment && sameNetworkExpression(r.Expr, expression) {
+			if r := object.Rule; r != nil && r.Table == "cake" && r.Comment == serverFirewallComment && sameNetworkExpression(r.Expr, expression) {
 				family, chain := networkNFTLocation(i)
 				if r.Family == family && r.Chain == chain && r.Handle != 0 {
-					fmt.Fprintf(&batch, "delete rule %s wdtt %s handle %d\n", family, chain, r.Handle)
+					fmt.Fprintf(&batch, "delete rule %s cake %s handle %d\n", family, chain, r.Handle)
 				}
 			}
 		}
@@ -135,18 +135,18 @@ func (system serverNetwork) cleanupOwnedInterface(state *serverNetworkLease) err
 		return err
 	}
 	for _, iface := range interfaces {
-		if iface.name != wgIfaceName {
+		if iface.name != cakeIfaceName {
 			continue
 		}
-		link, err := system.run("", "ip", "-j", "link", "show", "dev", wgIfaceName)
+		link, err := system.run("", "ip", "-j", "link", "show", "dev", cakeIfaceName)
 		var identity []struct {
 			Index int    `json:"ifindex"`
 			Alias string `json:"ifalias"`
 		}
 		if err != nil || json.Unmarshal([]byte(link), &identity) != nil || len(identity) != 1 || iface.index != state.Interface || identity[0].Index != state.Interface || identity[0].Alias != state.Alias {
-			return errors.New("интерфейс wdtt0 изменён извне; автоматическое удаление остановлено")
+			return errors.New("интерфейс cake0 изменён извне; автоматическое удаление остановлено")
 		}
-		if _, err := system.run("", "ip", "link", "del", "dev", wgIfaceName); err != nil {
+		if _, err := system.run("", "ip", "link", "del", "dev", cakeIfaceName); err != nil {
 			return err
 		}
 	}
@@ -176,7 +176,7 @@ func (system serverNetwork) restoreForwardingBaseline(config string, state *serv
 		if state.Restoring {
 			return errors.New("сеть изменилась во время восстановления IPv4 forwarding; журнал сохранён")
 		}
-		log.Print("[NAT] IPv4 forwarding сохранён: настройки сети изменены вне WDTT")
+		log.Print("[NAT] IPv4 forwarding сохранён: настройки сети изменены вне Cake")
 		return nil
 	}
 	state.Restoring = true
@@ -207,7 +207,7 @@ func (system serverNetwork) cleanupNetworkLease(config string, state *serverNetw
 		return err
 	}
 	if current := serverProcessIdentity(pid); current != "" && current == state.Process && (!stoppingOwner || current != serverProcessIdentity(os.Getpid())) {
-		return errors.New("служба WDTT ещё использует сеть")
+		return errors.New("служба Cake ещё использует сеть")
 	}
 	if err := system.cleanupFirewallLease(state); err != nil {
 		return err

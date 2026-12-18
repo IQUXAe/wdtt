@@ -70,7 +70,7 @@ func startNATTestProcess(t *testing.T, cmd *exec.Cmd) int {
 }
 
 func TestServerNATHTTPPeer(t *testing.T) {
-	mode := os.Getenv("WDTT_NAT_HTTP_PEER")
+	mode := os.Getenv("CAKE_NAT_HTTP_PEER")
 	if mode == "" {
 		return
 	}
@@ -101,7 +101,7 @@ func TestServerNATNetworkNamespace(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux network namespace acceptance")
 	}
-	if os.Getenv("WDTT_NAT_NAMESPACE_CHILD") != "1" {
+	if os.Getenv("CAKE_NAT_NAMESPACE_CHILD") != "1" {
 		for _, tool := range []string{"unshare", "ip", "iptables", "iptables-restore", "nft", "nsenter"} {
 			if !commandExists(tool) {
 				t.Skip("isolated network test requires " + tool)
@@ -120,7 +120,7 @@ func TestServerNATNetworkNamespace(t *testing.T) {
 			t.Fatal(err)
 		}
 		cmd := exec.Command("unshare", "--user", "--map-root-user", "--net", executable, "-test.run=^TestServerNATNetworkNamespace$", "-test.v")
-		cmd.Env = append(os.Environ(), "WDTT_NAT_NAMESPACE_CHILD=1")
+		cmd.Env = append(os.Environ(), "CAKE_NAT_NAMESPACE_CHILD=1")
 		cmd.ExtraFiles = []*os.File{original}
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("isolated acceptance failed: %v\n%s", err, output)
@@ -134,13 +134,13 @@ func TestServerNATNetworkNamespace(t *testing.T) {
 	wanPID := startNATTestProcess(t, exec.Command("unshare", "--net", "sh", "-c", "echo READY; exec sleep 120"))
 	clientPID := startNATTestProcess(t, exec.Command("unshare", "--net", "sh", "-c", "echo READY; exec sleep 120"))
 	natTestCommand(t, "ip", "link", "set", "lo", "up")
-	for _, pair := range [][3]string{{"eth0", "wan-peer", strconv.Itoa(wanPID)}, {"wdtt0", "client-peer", strconv.Itoa(clientPID)}} {
+	for _, pair := range [][3]string{{"eth0", "wan-peer", strconv.Itoa(wanPID)}, {"cake0", "client-peer", strconv.Itoa(clientPID)}} {
 		natTestCommand(t, "ip", "link", "add", pair[0], "type", "veth", "peer", "name", pair[1])
 		natTestCommand(t, "ip", "link", "set", pair[1], "netns", pair[2])
 		natTestCommand(t, "ip", "link", "set", pair[0], "up")
 	}
 	natTestCommand(t, "ip", "addr", "add", "192.0.2.2/24", "dev", "eth0")
-	natTestCommand(t, "ip", "addr", "add", "10.66.66.1/24", "dev", "wdtt0")
+	natTestCommand(t, "ip", "addr", "add", "10.66.66.1/24", "dev", "cake0")
 	peerCommand := func(pid int, args ...string) string {
 		return natTestCommand(t, "nsenter", append([]string{"-t", strconv.Itoa(pid), "-n", "ip"}, args...)...)
 	}
@@ -163,13 +163,13 @@ func TestServerNATNetworkNamespace(t *testing.T) {
 	natTestCommand(t, "ip", "route", "replace", "default", "via", "192.0.2.1", "dev", "eth0")
 	executable, _ := os.Executable()
 	server := exec.Command("nsenter", "-t", strconv.Itoa(wanPID), "-n", executable, "-test.run=^TestServerNATHTTPPeer$")
-	server.Env = append(os.Environ(), "WDTT_NAT_HTTP_PEER=listen")
+	server.Env = append(os.Environ(), "CAKE_NAT_HTTP_PEER=listen")
 	server.ExtraFiles = []*os.File{originalNamespace}
 	startNATTestProcess(t, server)
 	proveTraffic := func(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command("nsenter", "-t", strconv.Itoa(clientPID), "-n", executable, "-test.run=^TestServerNATHTTPPeer$")
-		cmd.Env = append(os.Environ(), "WDTT_NAT_HTTP_PEER=connect")
+		cmd.Env = append(os.Environ(), "CAKE_NAT_HTTP_PEER=connect")
 		cmd.ExtraFiles = []*os.File{originalNamespace}
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("real client/router/WAN HTTP failed: %v\n%s", err, output)
@@ -178,7 +178,7 @@ func TestServerNATNetworkNamespace(t *testing.T) {
 	t.Run("iptables repairs stale duplicates and shadowed forward", func(t *testing.T) {
 		natTestCommand(t, "iptables", "-A", "FORWARD", "-j", "DROP")
 		for _, direction := range []string{"-i", "-o"} {
-			natTestCommand(t, "iptables", "-A", "FORWARD", direction, "wdtt0", "-m", "comment", "--comment", serverFirewallComment, "-j", "ACCEPT")
+			natTestCommand(t, "iptables", "-A", "FORWARD", direction, "cake0", "-m", "comment", "--comment", serverFirewallComment, "-j", "ACCEPT")
 		}
 		for _, iface := range []string{"eth0@if12", "eth0", "eth0", "eth0", "eth0", "eth0", "eth0", "eth0"} {
 			natTestCommand(t, "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", "10.66.66.0/24", "-o", iface, "-m", "comment", "--comment", serverFirewallComment, "-j", "MASQUERADE")
@@ -186,14 +186,14 @@ func TestServerNATNetworkNamespace(t *testing.T) {
 		foreign := "-A POSTROUTING -s 10.66.66.0/24 -o eth0 -m comment --comment FOREIGN_CONTROL -j MASQUERADE"
 		natTestCommand(t, "iptables", strings.Fields("-t nat "+foreign)...)
 		natTestCommand(t, "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", "10.66.67.0/24", "-o", "eth0", "-m", "comment", "--comment", serverFirewallComment, "-j", "MASQUERADE")
-		if result, err := system.setup("wdtt0"); err != nil || !strings.Contains(result, "✅") {
+		if result, err := system.setup("cake0"); err != nil || !strings.Contains(result, "✅") {
 			t.Fatalf("setup: %q %v", result, err)
 		}
 		before := natTestCommand(t, "iptables", "-t", "nat", "-S", "POSTROUTING")
 		if !strings.Contains(before, foreign) || !strings.Contains(before, "10.66.67.0/24") || strings.Contains(before, "@if") {
 			t.Fatal("foreign rules lost or stale LXC rule survived", before)
 		}
-		if _, err := system.setup("wdtt0"); err != nil {
+		if _, err := system.setup("cake0"); err != nil {
 			t.Fatal(err)
 		}
 		if after := natTestCommand(t, "iptables", "-t", "nat", "-S", "POSTROUTING"); after != before {
@@ -201,7 +201,7 @@ func TestServerNATNetworkNamespace(t *testing.T) {
 		}
 		proveTraffic(t)
 		// A failed atomic restore must not report success or alter old rules.
-		natTestCommand(t, "iptables", "-A", "FORWARD", "-i", "wdtt0", "-m", "comment", "--comment", serverFirewallComment, "-j", "ACCEPT")
+		natTestCommand(t, "iptables", "-A", "FORWARD", "-i", "cake0", "-m", "comment", "--comment", serverFirewallComment, "-j", "ACCEPT")
 		before = natTestCommand(t, "iptables", "-S", "FORWARD")
 		failure := system
 		failure.run = func(input, name string, args ...string) (string, error) {
@@ -210,7 +210,7 @@ func TestServerNATNetworkNamespace(t *testing.T) {
 			}
 			return system.run(input, name, args...)
 		}
-		if result, err := failure.setup("wdtt0"); err == nil || result != "" {
+		if result, err := failure.setup("cake0"); err == nil || result != "" {
 			t.Fatal("failed restore reported success", result, err)
 		}
 		if after := natTestCommand(t, "iptables", "-S", "FORWARD"); after != before {
@@ -218,7 +218,7 @@ func TestServerNATNetworkNamespace(t *testing.T) {
 		}
 		minimal := system
 		minimal.exists = func(name string) bool { return name != "iptables-restore" && system.exists(name) }
-		if _, err := minimal.setup("wdtt0"); err != nil {
+		if _, err := minimal.setup("cake0"); err != nil {
 			t.Fatal("minimal iptables-only repair failed", err)
 		}
 		proveTraffic(t)
@@ -227,21 +227,21 @@ func TestServerNATNetworkNamespace(t *testing.T) {
 		natTestCommand(t, "nft", "flush", "ruleset") // isolated namespace only
 		native := system
 		native.exists = func(name string) bool { return name == "nft" }
-		if result, err := native.setup("wdtt0"); err != nil || !strings.Contains(result, "nft") {
+		if result, err := native.setup("cake0"); err != nil || !strings.Contains(result, "nft") {
 			t.Fatalf("nft setup: %q %v", result, err)
 		}
 		for i := 0; i < 7; i++ {
-			natTestCommand(t, "nft", "add", "rule", "ip", "wdtt", "postrouting", "ip", "saddr", "10.66.66.0/24", "oifname", `"eth0@if12"`, "masquerade")
+			natTestCommand(t, "nft", "add", "rule", "ip", "cake", "postrouting", "ip", "saddr", "10.66.66.0/24", "oifname", `"eth0@if12"`, "masquerade")
 		}
-		natTestCommand(t, "nft", "add", "rule", "ip", "wdtt", "postrouting", "ip", "saddr", "10.66.67.0/24", "masquerade", "comment", `"FOREIGN_CONTROL"`)
-		if _, err := native.setup("wdtt0"); err != nil {
+		natTestCommand(t, "nft", "add", "rule", "ip", "cake", "postrouting", "ip", "saddr", "10.66.67.0/24", "masquerade", "comment", `"FOREIGN_CONTROL"`)
+		if _, err := native.setup("cake0"); err != nil {
 			t.Fatal("legacy native cleanup failed", err)
 		}
 		before := natTestCommand(t, "nft", "-j", "list", "ruleset")
 		if !strings.Contains(before, "FOREIGN_CONTROL") || strings.Contains(before, "eth0@if12") {
 			t.Fatal("foreign rule lost or stale native rules survived", before)
 		}
-		if _, err := native.setup("wdtt0"); err != nil {
+		if _, err := native.setup("cake0"); err != nil {
 			t.Fatal(err)
 		}
 		if after := natTestCommand(t, "nft", "-j", "list", "ruleset"); after != before {
@@ -259,7 +259,7 @@ func TestServerNATNetworkNamespace(t *testing.T) {
 				state[i].Chain.Prio = 101
 			}
 		}
-		if _, err := native.nftPlan(state, "eth0", "wdtt0"); err == nil {
+		if _, err := native.nftPlan(state, "eth0", "cake0"); err == nil {
 			t.Fatal("incompatible base chain accepted")
 		}
 	})
@@ -270,11 +270,11 @@ func TestServerNFTPreservesUnknownExpressions(t *testing.T) {
 	var state struct {
 		NFTables []serverNFTObject `json:"nftables"`
 	}
-	err := json.Unmarshal([]byte(`{"nftables":[{"table":{"family":"ip","name":"wdtt"}},{"chain":{"family":"ip","table":"wdtt","name":"postrouting","type":"nat","hook":"postrouting","prio":100,"policy":"accept"}},{"rule":{"family":"ip","table":"wdtt","chain":"postrouting","handle":12,"expr":[{"accept":null}]}}]}`), &state)
+	err := json.Unmarshal([]byte(`{"nftables":[{"table":{"family":"ip","name":"cake"}},{"chain":{"family":"ip","table":"cake","name":"postrouting","type":"nat","hook":"postrouting","prio":100,"policy":"accept"}},{"rule":{"family":"ip","table":"cake","chain":"postrouting","handle":12,"expr":[{"accept":null}]}}]}`), &state)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := system.nftPlan(state.NFTables, "eth0", "wdtt0")
+	plan, err := system.nftPlan(state.NFTables, "eth0", "cake0")
 	if err != nil || strings.Contains(plan, "handle 12") || strings.Contains(plan, "flush") || strings.Contains(plan, "delete table") {
 		t.Fatal("foreign native rule would be removed", plan, err)
 	}

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,61 +12,30 @@ import (
 	"strings"
 	"syscall"
 
-	"golang.org/x/crypto/curve25519"
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
 const (
-	defaultConfigPath = "/etc/wdtt/config.json"
+	defaultConfigPath = "/etc/cake/config.json"
 	defaultListenAddr = "0.0.0.0:56000"
-	defaultWGBackend  = "auto"
-	defaultWGMTU      = 1360
+	defaultMTU        = proto.DefaultMTU
 )
 
-// PeerConfig represents a single WireGuard peer permitted on the server.
+// PeerConfig represents an authorized Cake client peer.
 type PeerConfig struct {
 	Name      string `json:"name"`
 	PublicKey string `json:"public_key"`
 	Address   string `json:"address"`
 }
 
-// ServerConfig stores only the critical settings required to operate the server.
+// ServerConfig stores the Cake server settings.
 type ServerConfig struct {
 	Listen           string       `json:"listen"`
-	WGPort           int          `json:"wg_port"`
-	WGMTU            int          `json:"wg_mtu,omitempty"`
-	WGBackend        string       `json:"wg_backend"`
+	MTU              int          `json:"mtu,omitempty"`
 	ManageInput      bool         `json:"manage_input"`
 	ServerPrivateKey string       `json:"server_private_key"`
 	ObfsKey          string       `json:"obfs_key"`
 	Peers            []PeerConfig `json:"peers"`
-}
-
-func generateKeyPair() (privB64, pubB64 string, err error) {
-	var priv [32]byte
-	if _, err := rand.Read(priv[:]); err != nil {
-		return "", "", err
-	}
-	priv[0] &= 248
-	priv[31] = (priv[31] & 127) | 64
-	pub, err := curve25519.X25519(priv[:], curve25519.Basepoint)
-	if err != nil {
-		return "", "", err
-	}
-	return base64.StdEncoding.EncodeToString(priv[:]),
-		base64.StdEncoding.EncodeToString(pub), nil
-}
-
-func publicKeyFromPrivate(privB64 string) (string, error) {
-	raw, err := proto.ValidateWGKey(privB64)
-	if err != nil {
-		return "", err
-	}
-	pub, err := curve25519.X25519(raw, curve25519.Basepoint)
-	if err != nil {
-		return "", err
-	}
-	return base64.StdEncoding.EncodeToString(pub), nil
 }
 
 func ensurePrivateDir(dir string) error {
@@ -86,7 +54,7 @@ func ensurePrivateDir(dir string) error {
 
 func writeSyncedFileAtomically(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".wdtt-tmp-*")
+	tmp, err := os.CreateTemp(dir, ".cake-tmp-*")
 	if err != nil {
 		return err
 	}
@@ -126,7 +94,7 @@ func lockConfigDir(dir string) (func(), error) {
 	if err := ensurePrivateDir(dir); err != nil {
 		return nil, err
 	}
-	lockPath := filepath.Join(dir, ".wdtt.lock")
+	lockPath := filepath.Join(dir, ".cake.lock")
 	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if os.IsExist(err) {
 		file, err = os.OpenFile(lockPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
@@ -136,7 +104,7 @@ func lockConfigDir(dir string) (func(), error) {
 	}
 	fail := func() (func(), error) {
 		_ = file.Close()
-		return nil, errors.New("конфигурация уже заблокирована другим процессом wdtt-server")
+		return nil, errors.New("конфигурация уже заблокирована другим процессом cake-server")
 	}
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 {
@@ -162,31 +130,16 @@ func validateAndNormalizeServerConfig(cfg *ServerConfig) error {
 	if strings.TrimSpace(cfg.Listen) == "" {
 		cfg.Listen = defaultListenAddr
 	}
-	if cfg.WGPort == 0 {
-		cfg.WGPort = defaultInternalWGPort
+	if cfg.MTU == 0 {
+		cfg.MTU = defaultMTU
 	}
-	if cfg.WGMTU == 0 {
-		cfg.WGMTU = defaultWGMTU
-	}
-	if cfg.WGMTU < proto.MinMTU || cfg.WGMTU > proto.MaxMTU {
-		return fmt.Errorf("некорректный wg_mtu: %d (ожидается %d..%d)", cfg.WGMTU, proto.MinMTU, proto.MaxMTU)
-	}
-	cfg.WGBackend = strings.ToLower(strings.TrimSpace(cfg.WGBackend))
-	if cfg.WGBackend == "" {
-		cfg.WGBackend = defaultWGBackend
-	}
-	switch cfg.WGBackend {
-	case "auto", "kernel", "userspace":
-	default:
-		return fmt.Errorf("некорректный wg_backend %q", cfg.WGBackend)
+	if cfg.MTU < proto.MinMTU || cfg.MTU > proto.MaxMTU {
+		return fmt.Errorf("некорректный mtu: %d (ожидается %d..%d)", cfg.MTU, proto.MinMTU, proto.MaxMTU)
 	}
 	if _, err := parseListenPort(cfg.Listen); err != nil {
 		return err
 	}
-	if cfg.WGPort < 1 || cfg.WGPort > 65535 {
-		return fmt.Errorf("некорректный wg_port: %d", cfg.WGPort)
-	}
-	if _, err := publicKeyFromPrivate(cfg.ServerPrivateKey); err != nil {
+	if _, err := proto.PublicKeyFromPrivate(cfg.ServerPrivateKey); err != nil {
 		return fmt.Errorf("некорректный server_private_key: %w", err)
 	}
 	obfsRaw, err := proto.ParseObfsKey(cfg.ObfsKey)
@@ -194,7 +147,6 @@ func validateAndNormalizeServerConfig(cfg *ServerConfig) error {
 		return fmt.Errorf("некорректный obfs_key: %w", err)
 	}
 	cfg.ObfsKey = base64.RawURLEncoding.EncodeToString(obfsRaw)
-
 	return normalizeConfiguredPeers(cfg)
 }
 
@@ -213,7 +165,7 @@ func normalizeConfiguredPeers(cfg *ServerConfig) error {
 		}
 		seenNames[peer.Name] = struct{}{}
 
-		pubRaw, err := proto.ValidateWGKey(peer.PublicKey)
+		pubRaw, err := proto.ValidateX25519Key(peer.PublicKey)
 		if err != nil {
 			return fmt.Errorf("peer %q: %w", peer.Name, err)
 		}

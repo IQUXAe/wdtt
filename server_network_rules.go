@@ -12,10 +12,13 @@ func networkRules(external string, ports [2]int) [][]string {
 	comment := []string{"-m", "comment", "--comment", serverFirewallComment}
 	rules := make([][]string, 7)
 	rules[0] = append(append([]string{"-s", serverNATSubnet(), "-o", external}, comment...), "-j", "MASQUERADE")
-	rules[1] = append(append([]string{"-i", wgIfaceName}, comment...), "-j", "ACCEPT")
-	rules[2] = append(append([]string{"-o", wgIfaceName}, comment...), "-j", "ACCEPT")
+	rules[1] = append(append([]string{"-i", cakeIfaceName}, comment...), "-j", "ACCEPT")
+	rules[2] = append(append([]string{"-o", cakeIfaceName}, comment...), "-j", "ACCEPT")
 	if ports != [2]int{} {
 		for i, port := range ports {
+			if port <= 0 {
+				continue
+			}
 			rules[3+i] = append(append([]string{"-p", "udp", "--dport", strconv.Itoa(port)}, comment...), "-j", "ACCEPT")
 		}
 	}
@@ -29,10 +32,13 @@ func networkRules(external string, ports [2]int) [][]string {
 func networkNFTExpressions(external string, ports [2]int) [][]map[string]any {
 	rules := make([][]map[string]any, 7)
 	rules[0] = []map[string]any{nftSourceMatch(), nftInterfaceMatch("oifname", external), {"masquerade": nil}}
-	rules[1] = []map[string]any{nftInterfaceMatch("iifname", wgIfaceName), {"accept": nil}}
-	rules[2] = []map[string]any{nftInterfaceMatch("oifname", wgIfaceName), {"accept": nil}}
+	rules[1] = []map[string]any{nftInterfaceMatch("iifname", cakeIfaceName), {"accept": nil}}
+	rules[2] = []map[string]any{nftInterfaceMatch("oifname", cakeIfaceName), {"accept": nil}}
 	if ports != [2]int{} {
 		for i, port := range ports {
+			if port <= 0 {
+				continue
+			}
 			rules[3+i] = []map[string]any{{"match": map[string]any{"op": "==", "left": map[string]any{"payload": map[string]any{"protocol": "udp", "field": "dport"}}, "right": float64(port)}}, {"accept": nil}}
 		}
 	}
@@ -97,29 +103,36 @@ func sameNetworkExpression(a, b []map[string]any) bool {
 	return string(x) == string(y)
 }
 
+func (system serverNetwork) setupServerInputIPTables(ports [2]int) error {
+	for _, rule := range networkRules("unused", ports)[3:5] {
+		if rule == nil {
+			continue
+		}
+		output, err := system.run("", "iptables", "-w", "5", "-S", "INPUT")
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, line := range strings.Split(output, "\n") {
+			if sameNetworkRule(iptablesRuleWords(line, "INPUT"), rule) {
+				found = true
+			}
+		}
+		if !found {
+			if _, err := system.run("", "iptables", append([]string{"-w", "5", "-I", "INPUT", "1"}, rule...)...); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (system serverNetwork) setupServerInput(backend string, ports [2]int) error {
 	if ports == [2]int{} {
 		return nil
 	}
 	if backend == "iptables" {
-		for _, rule := range networkRules("unused", ports)[3:5] {
-			output, err := system.run("", "iptables", "-w", "5", "-S", "INPUT")
-			if err != nil {
-				return err
-			}
-			found := false
-			for _, line := range strings.Split(output, "\n") {
-				if sameNetworkRule(iptablesRuleWords(line, "INPUT"), rule) {
-					found = true
-				}
-			}
-			if !found {
-				if _, err := system.run("", "iptables", append([]string{"-w", "5", "-I", "INPUT", "1"}, rule...)...); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		return system.setupServerInputIPTables(ports)
 	}
 	objects, err := system.nftState()
 	if err != nil {
@@ -127,26 +140,29 @@ func (system serverNetwork) setupServerInput(backend string, ports [2]int) error
 	}
 	chain := false
 	for _, object := range objects {
-		if c := object.Chain; c != nil && c.Family == "inet" && c.Table == "wdtt" && c.Name == "input" {
+		if c := object.Chain; c != nil && c.Family == "inet" && c.Table == "cake" && c.Name == "input" {
 			if c.Type != "filter" || c.Hook != "input" || c.Prio != 0 || c.Policy != "accept" {
-				return errors.New("несовместимая цепочка nft inet/wdtt/input")
+				return errors.New("несовместимая цепочка nft inet/cake/input")
 			}
 			chain = true
 		}
 	}
 	var batch strings.Builder
 	if !chain {
-		batch.WriteString("add chain inet wdtt input { type filter hook input priority 0; policy accept; }\n")
+		batch.WriteString("add chain inet cake input { type filter hook input priority 0; policy accept; }\n")
 	}
 	for i, expression := range networkNFTExpressions("unused", ports)[3:5] {
+		if expression == nil {
+			continue
+		}
 		found := false
 		for _, object := range objects {
-			if r := object.Rule; r != nil && r.Family == "inet" && r.Table == "wdtt" && r.Chain == "input" && (r.Comment == "" || r.Comment == serverFirewallComment) && sameNetworkExpression(r.Expr, expression) {
+			if r := object.Rule; r != nil && r.Family == "inet" && r.Table == "cake" && r.Chain == "input" && (r.Comment == "" || r.Comment == serverFirewallComment) && sameNetworkExpression(r.Expr, expression) {
 				found = true
 			}
 		}
 		if !found {
-			fmt.Fprintf(&batch, "insert rule inet wdtt input udp dport %d accept comment %q\n", ports[i], serverFirewallComment)
+			fmt.Fprintf(&batch, "insert rule inet cake input udp dport %d accept comment %q\n", ports[i], serverFirewallComment)
 		}
 	}
 	if batch.Len() != 0 {
@@ -183,21 +199,21 @@ func (system serverNetwork) setupServerMSS(backend string) error {
 	}
 	chain := false
 	for _, object := range objects {
-		if c := object.Chain; c != nil && c.Family == "inet" && c.Table == "wdtt" && c.Name == "mss" {
+		if c := object.Chain; c != nil && c.Family == "inet" && c.Table == "cake" && c.Name == "mss" {
 			if c.Type != "filter" || c.Hook != "forward" || c.Prio != -150 || c.Policy != "accept" {
-				return errors.New("несовместимая цепочка nft inet/wdtt/mss")
+				return errors.New("несовместимая цепочка nft inet/cake/mss")
 			}
 			chain = true
 		}
 	}
 	var batch strings.Builder
 	if !chain {
-		batch.WriteString("add chain inet wdtt mss { type filter hook forward priority -150; policy accept; }\n")
+		batch.WriteString("add chain inet cake mss { type filter hook forward priority -150; policy accept; }\n")
 	}
 	for i, expression := range networkNFTExpressions("unused", [2]int{})[5:] {
 		found := false
 		for _, object := range objects {
-			if r := object.Rule; r != nil && r.Family == "inet" && r.Table == "wdtt" && r.Chain == "mss" && (r.Comment == "" || r.Comment == serverFirewallComment) && sameNetworkExpression(r.Expr, expression) {
+			if r := object.Rule; r != nil && r.Family == "inet" && r.Table == "cake" && r.Chain == "mss" && (r.Comment == "" || r.Comment == serverFirewallComment) && sameNetworkExpression(r.Expr, expression) {
 				found = true
 			}
 		}
@@ -206,7 +222,7 @@ func (system serverNetwork) setupServerMSS(backend string) error {
 			if i == 1 {
 				field = "daddr"
 			}
-			fmt.Fprintf(&batch, "insert rule inet wdtt mss ip %s %s tcp flags syn tcp option maxseg size set rt mtu comment %q\n", field, serverNATSubnet(), serverFirewallComment)
+			fmt.Fprintf(&batch, "insert rule inet cake mss ip %s %s tcp flags syn tcp option maxseg size set rt mtu comment %q\n", field, serverNATSubnet(), serverFirewallComment)
 		}
 	}
 	if batch.Len() != 0 {
@@ -241,15 +257,15 @@ func (system serverNetwork) deleteEmptyNFTChains(state *serverNetworkLease, obje
 		}
 		present, empty := false, true
 		for _, object := range objects {
-			if c := object.Chain; c != nil && c.Family == pair[0] && c.Table == "wdtt" && c.Name == pair[1] {
+			if c := object.Chain; c != nil && c.Family == pair[0] && c.Table == "cake" && c.Name == pair[1] {
 				present = true
 			}
-			if r := object.Rule; r != nil && r.Family == pair[0] && r.Table == "wdtt" && r.Chain == pair[1] {
+			if r := object.Rule; r != nil && r.Family == pair[0] && r.Table == "cake" && r.Chain == pair[1] {
 				empty = false
 			}
 		}
 		if present && empty {
-			if _, err := system.run("", "nft", "delete", "chain", pair[0], "wdtt", pair[1]); err != nil {
+			if _, err := system.run("", "nft", "delete", "chain", pair[0], "cake", pair[1]); err != nil {
 				return err
 			}
 		}
@@ -266,14 +282,14 @@ func (system serverNetwork) deleteEmptyNFTTableIfUnused(family string) error {
 	}
 	present := false
 	for _, object := range current {
-		if t := object.Table; t != nil && t.Family == family && t.Name == "wdtt" {
+		if t := object.Table; t != nil && t.Family == family && t.Name == "cake" {
 			present = true
 		}
 	}
 	if !present {
 		return nil
 	}
-	raw, err := system.run("", "nft", "-j", "list", "table", family, "wdtt")
+	raw, err := system.run("", "nft", "-j", "list", "table", family, "cake")
 	if err != nil {
 		return err
 	}
@@ -296,7 +312,7 @@ func (system serverNetwork) deleteEmptyNFTTableIfUnused(family string) error {
 		}
 	}
 	if empty && count == 1 {
-		if _, err := system.run("", "nft", "delete", "table", family, "wdtt"); err != nil {
+		if _, err := system.run("", "nft", "delete", "table", family, "cake"); err != nil {
 			return err
 		}
 	}

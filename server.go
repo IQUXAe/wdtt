@@ -13,16 +13,15 @@ import (
 	"syscall"
 	"time"
 
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
 const (
-	wdttServerVersion     = "23"
-	wgIfaceName           = "wdtt0"
-	wgServerAddr          = "10.66.66.1"
-	wgServerCIDR          = wgServerAddr + "/24"
-	defaultInternalWGPort = 56001
-	clientIdleTimeout     = 90 * time.Second
+	cakeServerVersion = "1"
+	cakeIfaceName     = "cake0"
+	cakeServerAddr    = "10.66.66.1"
+	cakeServerCIDR    = cakeServerAddr + "/24"
+	clientIdleTimeout = 90 * time.Second
 )
 
 func handleServerCLISubcommand() bool {
@@ -31,7 +30,7 @@ func handleServerCLISubcommand() bool {
 	}
 	switch os.Args[1] {
 	case "--version", "-version":
-		fmt.Println(wdttServerVersion)
+		fmt.Println(cakeServerVersion)
 		return true
 	case "init", "add-peer", "del-peer", "list-peers":
 		if err := runServerSubcommand(os.Args[1], os.Args[2:], os.Stdout); err != nil {
@@ -48,9 +47,9 @@ func main() {
 	}
 
 	configPath := flag.String("config", defaultConfigPath, "путь к config.json")
-	networkCleanupFlag := flag.Bool("network-cleanup", false, "восстановить только подтверждённые сетевые изменения остановленного WDTT")
+	networkCleanupFlag := flag.Bool("network-cleanup", false, "восстановить только подтверждённые сетевые изменения остановленного Cake")
 	flag.Parse()
-	proto.MetricsEnabled.Store(os.Getenv("WDTT_TRANSPORT_METRICS") == "1")
+	proto.MetricsEnabled.Store(os.Getenv("CAKE_TRANSPORT_METRICS") == "1")
 
 	configDir := filepath.Dir(*configPath)
 	if *networkCleanupFlag {
@@ -58,16 +57,18 @@ func main() {
 			log.Print("[NAT] Восстановление остановлено: ", err)
 			os.Exit(1)
 		}
-		fmt.Println("WDTT_NETWORK_CLEANUP=ok")
+		fmt.Println("CAKE_NETWORK_CLEANUP=ok")
 		return
 	}
 
-	cfg, obfsKey := mustLoadServerStartup(*configPath)
+	cfg, serverPriv, obfsKey := mustLoadServerStartup(*configPath)
+	defer proto.ZeroBytes(serverPriv)
 	defer proto.ZeroBytes(obfsKey)
 
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 	log.Println("══════════════════════════════════════════")
-	log.Println("   WDTT Server (Static Key)")
+	log.Printf("   Cake Server (%s)", proto.CakeVersion)
+	log.Printf("   HW AES: %v (%s)", proto.HardwareAESAvailable(), proto.CipherName(proto.NegotiateCipher(proto.PreferredCipherCaps(), proto.PreferredCipherCaps())))
 	log.Println("══════════════════════════════════════════")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -76,13 +77,17 @@ func main() {
 	defer close(done)
 	setupSignalHandlers(cancel, done, configDir)
 
-	runServer(ctx, *configPath, configDir, cfg, obfsKey)
+	runServer(ctx, *configPath, configDir, cfg, serverPriv, obfsKey)
 }
 
-func mustLoadServerStartup(configPath string) (*ServerConfig, []byte) {
+func mustLoadServerStartup(configPath string) (*ServerConfig, []byte, []byte) {
 	cfg, err := loadServerConfig(configPath)
 	if err != nil {
 		log.Fatalf("[CONFIG] Не удалось загрузить %s: %v", configPath, err)
+	}
+	serverPriv, err := proto.ValidateX25519Key(cfg.ServerPrivateKey)
+	if err != nil {
+		log.Fatalf("[CONFIG] Некорректный server_private_key: %v", err)
 	}
 	obfsKey, err := proto.ParseObfsKey(cfg.ObfsKey)
 	if err != nil {
@@ -91,15 +96,15 @@ func mustLoadServerStartup(configPath string) (*ServerConfig, []byte) {
 	serverNetworkConfigDir = filepath.Dir(configPath)
 	if cfg.ManageInput {
 		listenPort, err := parseListenPort(cfg.Listen)
-		if err != nil || listenPort == cfg.WGPort {
-			log.Fatal("[NAT] Некорректные UDP-порты firewall (listen и wg_port должны отличаться)")
+		if err != nil {
+			log.Fatal("[NAT] Некорректный порт listen firewall")
 		}
-		serverNetworkInputPorts = [2]int{listenPort, cfg.WGPort}
+		serverNetworkInputPorts = [2]int{listenPort, 0}
 	}
-	return cfg, obfsKey
+	return cfg, serverPriv, obfsKey
 }
 
-func runServer(ctx context.Context, configPath, configDir string, cfg *ServerConfig, obfsKey []byte) {
+func runServer(ctx context.Context, configPath, configDir string, cfg *ServerConfig, serverPriv, obfsKey []byte) {
 	unlockConfig, err := lockConfigDir(configDir)
 	if err != nil {
 		log.Fatalf("[CONFIG] Безопасный запуск остановлен: %v", err)
@@ -110,15 +115,15 @@ func runServer(ctx context.Context, configPath, configDir string, cfg *ServerCon
 		log.Fatalf("[NAT] Прежняя сеть требует безопасного восстановления: %v", err)
 	}
 
-	wgDev, err := startWGBackend(cfg.WGBackend, cfg.ServerPrivateKey, cfg.WGPort, cfg.WGMTU, configDir)
+	tunDev, err := openCakeTUN(cfg.MTU, configDir)
 	if err != nil {
-		log.Fatalf("[WG] Запуск: %v", err)
+		log.Fatalf("[TUN] Запуск: %v", err)
 	}
-	defer cleanupWGAndNetwork(wgDev, configDir)
+	defer cleanupTUNAndNetwork(tunDev, configDir)
 
-	var wgReloadMu sync.Mutex
-	appliedPeers := syncPeersToWG(wgDev, cfg.Peers, nil)
-	startReloadHandler(ctx, configPath, cfg, wgDev, &wgReloadMu, &appliedPeers)
+	peers := newPeerRegistry(cfg)
+	startReloadHandler(ctx, configPath, cfg, peers)
+	go readTUNLoop(ctx, tunDev)
 	go statsLoop(ctx)
 
 	addr, err := net.ResolveUDPAddr("udp", cfg.Listen)
@@ -127,17 +132,22 @@ func runServer(ctx context.Context, configPath, configDir string, cfg *ServerCon
 	}
 	listener, err := listenWrapped(addr)
 	if err != nil {
-		log.Fatalf("[WRAP] %v", err)
+		log.Fatalf("[CAKE] %v", err)
 	}
 	context.AfterFunc(ctx, func() { _ = listener.Close() })
 
-	wgEndpoint := fmt.Sprintf("127.0.0.1:%d", cfg.WGPort)
-	log.Printf("   UDP: %s | WG: %s (MTU=%d) | NAT: %s | Peers: %d", cfg.Listen, wgEndpoint, cfg.WGMTU, natType, len(cfg.Peers))
+	log.Printf("   UDP: %s | TUN: %s (MTU=%d) | NAT: %s | Peers: %d", cfg.Listen, cakeIfaceName, cfg.MTU, natType, len(cfg.Peers))
 	log.Println("[SERVER] Готов")
-	acceptClientLoop(ctx, listener, wgEndpoint, obfsKey)
+	acceptClientLoop(ctx, listener, tunDev, peers, serverPriv, obfsKey)
 }
 
-func acceptClientLoop(ctx context.Context, listener *opportunisticUDPListener, wgEndpoint string, obfsKey []byte) {
+func acceptClientLoop(
+	ctx context.Context,
+	listener *opportunisticUDPListener,
+	tun tunDevice,
+	peers *peerRegistry,
+	serverPriv, obfsKey []byte,
+) {
 	var wg sync.WaitGroup
 	for {
 		pc, remoteAddr, err := listener.Accept()
@@ -152,7 +162,7 @@ func acceptClientLoop(ctx context.Context, listener *opportunisticUDPListener, w
 		go func(conn net.PacketConn, remote net.Addr) {
 			defer wg.Done()
 			defer conn.Close()
-			handleConn(ctx, conn, remote, wgEndpoint, obfsKey)
+			handleConn(ctx, conn, remote, tun, peers, serverPriv, obfsKey)
 		}(pc, remoteAddr)
 	}
 }
@@ -193,14 +203,7 @@ func setupSignalHandlers(cancel context.CancelFunc, done <-chan struct{}, config
 	}()
 }
 
-func startReloadHandler(
-	ctx context.Context,
-	configPath string,
-	initialCfg *ServerConfig,
-	wgDev wgDevice,
-	mu *sync.Mutex,
-	applied *map[string]PeerConfig,
-) {
+func startReloadHandler(ctx context.Context, configPath string, initialCfg *ServerConfig, peers *peerRegistry) {
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	prevCfg := *initialCfg
@@ -217,29 +220,24 @@ func startReloadHandler(
 				log.Printf("[RELOAD] Ошибка чтения %s: %v", configPath, err)
 				continue
 			}
-			if configRequiresRestart(reloaded, &prevCfg) {
-				log.Print("[RELOAD] Изменения listen/wg_port/wg_mtu/wg_backend/manage_input/ключей требуют перезапуска сервиса")
+			if reloaded.Listen != prevCfg.Listen ||
+				reloaded.MTU != prevCfg.MTU ||
+				reloaded.ManageInput != prevCfg.ManageInput ||
+				reloaded.ObfsKey != prevCfg.ObfsKey ||
+				reloaded.ServerPrivateKey != prevCfg.ServerPrivateKey {
+				log.Print("[RELOAD] Изменения listen/mtu/manage_input/ключей требуют перезапуска сервиса")
 			}
 			prevCfg = *reloaded
-			mu.Lock()
-			*applied = syncPeersToWG(wgDev, reloaded.Peers, *applied)
-			mu.Unlock()
+			allowed := peers.update(reloaded.Peers)
+			revokeMissingPeers(allowed)
 		}
 	}()
 }
 
-func configRequiresRestart(next, prev *ServerConfig) bool {
-	return next.Listen != prev.Listen ||
-		next.WGPort != prev.WGPort ||
-		next.WGMTU != prev.WGMTU ||
-		next.WGBackend != prev.WGBackend ||
-		next.ManageInput != prev.ManageInput ||
-		next.ObfsKey != prev.ObfsKey ||
-		next.ServerPrivateKey != prev.ServerPrivateKey
-}
-
-func cleanupWGAndNetwork(wgDev wgDevice, configDir string) {
-	wgDev.Close()
+func cleanupTUNAndNetwork(tunDev tunDevice, configDir string) {
+	if tunDev != nil {
+		_ = tunDev.Close()
+	}
 	state, err := readServerNetworkLease(configDir)
 	if err != nil {
 		log.Print("[NAT] Журнал восстановления сохранён: ", err)
@@ -264,7 +262,7 @@ func listenWrapped(addr *net.UDPAddr) (*opportunisticUDPListener, error) {
 	}
 	listener, err := listenOpportunisticUDP("udp", addr, listenConfig)
 	if err != nil {
-		return nil, fmt.Errorf("wrap: udp listen: %w", err)
+		return nil, fmt.Errorf("cake: udp listen: %w", err)
 	}
 	log.Printf(
 		"[UDP] ReadBatch=%d | WriteBatch=opportunistic/%d | queue=%d",

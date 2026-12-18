@@ -2,38 +2,49 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
+	"sync"
 	"sync/atomic"
+	"time"
 
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
-// A WireGuard peer has one roaming UDP endpoint. A deviceWGRelay gives all
-// workers of one transport session a single stable source socket and multiplexes
-// the already-encrypted WireGuard datagrams around it.
-type deviceWGAttachment struct {
-	slot       uint32
+const (
+	cakeDownlinkBuf       = 512
+	cakeSoftQueueLimit    = 64
+	cakeReadBatchSize     = 64
+	cakeControlWriteEvery = time.Second
+)
+
+type cakeAttachment struct {
+	slot       uint16
 	attempt    uint64
 	tier       atomic.Uint32
 	rttNs      atomic.Int64
+	lossPm     atomic.Uint32
+	queueHint  atomic.Uint32
 	retired    atomic.Bool
 	conn       net.PacketConn
+	cipher     *proto.WorkerCipher
+	loss       proto.LossTracker
 	queue      *proto.TransportQueue
 	downstream chan []byte
 }
 
-func (a *deviceWGAttachment) isRetired() bool {
+func (a *cakeAttachment) isRetired() bool {
 	return a.retired.Load()
 }
 
-func (a *deviceWGAttachment) queueDepth() int {
+func (a *cakeAttachment) queueDepth() int {
 	if a.queue != nil {
 		return len(a.queue.Items)
 	}
 	return len(a.downstream)
 }
 
-func (a *deviceWGAttachment) offerData(p []byte) bool {
+func (a *cakeAttachment) offerData(p []byte) bool {
 	if a.isRetired() {
 		return false
 	}
@@ -48,7 +59,37 @@ func (a *deviceWGAttachment) offerData(p []byte) bool {
 	}
 }
 
-func (a *deviceWGAttachment) takeData(ctx context.Context) ([]byte, bool) {
+func (a *cakeAttachment) offerFrame(frameType uint8, flowID uint32, payload []byte) bool {
+	if a.isRetired() {
+		return false
+	}
+	frame := proto.AppendFrame(proto.GetPacketBuf(0)[:0], frameType, flowID, payload, false)
+	if !a.offerData(frame) {
+		proto.PutPacketBuf(frame)
+		return false
+	}
+	return true
+}
+
+func (a *cakeAttachment) offerSeqFrame(frameType uint8, flowID, seq uint32, payload []byte) bool {
+	if a.isRetired() {
+		return false
+	}
+	buf := proto.GetPacketBuf(proto.FrameHeaderLen + 4 + len(payload))
+	buf = buf[:proto.FrameHeaderLen+4+len(payload)]
+	buf[0] = frameType
+	buf[1] = 0
+	binary.BigEndian.PutUint32(buf[2:6], flowID)
+	binary.BigEndian.PutUint32(buf[6:10], seq)
+	copy(buf[10:], payload)
+	if !a.offerData(buf) {
+		proto.PutPacketBuf(buf)
+		return false
+	}
+	return true
+}
+
+func (a *cakeAttachment) takeData(ctx context.Context) ([]byte, bool) {
 	if a.queue == nil {
 		select {
 		case p := <-a.downstream:
@@ -64,7 +105,7 @@ func (a *deviceWGAttachment) takeData(ctx context.Context) ([]byte, bool) {
 	return p.Data, ok
 }
 
-func (a *deviceWGAttachment) drainDownlink() {
+func (a *cakeAttachment) drainDownlink() {
 	if a.queue != nil {
 		for {
 			select {
@@ -84,3 +125,19 @@ func (a *deviceWGAttachment) drainDownlink() {
 		}
 	}
 }
+
+func (a *cakeAttachment) metricsSnapshot() proto.WorkerMetrics {
+	rxLoss, rxBps := a.loss.Snapshot()
+	loss := max(rxLoss, uint16(a.lossPm.Load()))
+	return proto.WorkerMetrics{
+		Slot:         a.slot,
+		Tier:         proto.PathTier(a.tier.Load()),
+		RTTNs:        a.rttNs.Load(),
+		LossPermille: loss,
+		DeliveryBps:  rxBps,
+		QueueDepth:   max(a.queueDepth(), int(a.queueHint.Load())),
+		SoftLimit:    cakeSoftQueueLimit,
+	}
+}
+
+var _ = sync.Mutex{}

@@ -6,116 +6,73 @@ import (
 	"strings"
 	"testing"
 
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
-func TestGenerateAndDeriveWireGuardKeyPair(t *testing.T) {
-	priv, pub, err := generateKeyPair()
-	if err != nil {
-		t.Fatalf("generateKeyPair: %v", err)
-	}
-	derived, err := publicKeyFromPrivate(priv)
-	if err != nil {
-		t.Fatalf("publicKeyFromPrivate: %v", err)
-	}
-	if derived != pub {
-		t.Fatalf("derived pub = %q, want %q", derived, pub)
-	}
-	hexKey, err := proto.WGKeyToHex(pub)
-	if err != nil || len(hexKey) != 64 {
-		t.Fatalf("WGKeyToHex failed: len=%d err=%v", len(hexKey), err)
-	}
-}
-
-func TestServerConfigCLIRoundTripAndValidation(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "config.json")
-
+func TestServerCLIInitAddListDelPeer(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	var out bytes.Buffer
-	err := runServerSubcommand("init", []string{
-		"-config", cfgPath,
-		"-host", "vpn.example.com",
-		"-peer", "phone",
-		"-dns", "77.88.8.8",
-		"-mtu", "1360",
-	}, &out)
-	if err != nil {
+	if err := runServerSubcommand("init", []string{"-config", cfgPath, "-host", "203.0.113.1", "-peer", "alpha", "-mtu", "1400"}, &out); err != nil {
 		t.Fatalf("init: %v", err)
 	}
-
 	var initLink string
 	for _, line := range strings.Split(out.String(), "\n") {
-		if strings.HasPrefix(line, "wdtt://") {
-			initLink = line
-			break
+		if strings.HasPrefix(line, "cake://") {
+			initLink = strings.TrimSpace(line)
 		}
 	}
 	if initLink == "" {
-		t.Fatalf("init did not print wdtt:// link:\n%s", out.String())
+		t.Fatalf("init did not print cake:// link:\n%s", out.String())
 	}
-	parsedInit, err := proto.ParseLink(initLink)
+	parsed, err := proto.ParseLink(initLink)
 	if err != nil {
-		t.Fatalf("ParseLink(init): %v", err)
+		t.Fatalf("ParseLink: %v", err)
 	}
-	if parsedInit.Host != "vpn.example.com" || parsedInit.Address != "10.66.66.2/32" || parsedInit.Name != "phone" {
-		t.Fatalf("unexpected init link profile: %+v", parsedInit)
-	}
-
-	// Refuse overwrite without -force.
-	out.Reset()
-	if err := runServerSubcommand("init", []string{"-config", cfgPath}, &out); err == nil {
-		t.Fatal("init overwrote existing config without -force")
+	if parsed.Address != "10.66.66.2/32" || parsed.MTU != 1400 || parsed.Name != "alpha" {
+		t.Fatalf("parsed link = %+v", parsed)
 	}
 
-	// Add second peer and verify sequential IP allocation + link parsing.
 	out.Reset()
-	if err := runServerSubcommand("add-peer", []string{"-config", cfgPath, "-name", "laptop", "-host", "vpn.example.com"}, &out); err != nil {
+	if err := runServerSubcommand("add-peer", []string{"-config", cfgPath, "-name", "beta", "-host", "vpn.example.com", "-dns", "8.8.8.8"}, &out); err != nil {
 		t.Fatalf("add-peer: %v", err)
 	}
-	var addLink string
+	var betaLink string
 	for _, line := range strings.Split(out.String(), "\n") {
-		if strings.HasPrefix(line, "wdtt://") {
-			addLink = line
-			break
+		if strings.HasPrefix(line, "cake://") {
+			betaLink = strings.TrimSpace(line)
 		}
 	}
-	parsedAdd, err := proto.ParseLink(addLink)
+	parsedBeta, err := proto.ParseLink(betaLink)
 	if err != nil {
-		t.Fatalf("ParseLink(add-peer): %v", err)
+		t.Fatalf("ParseLink(beta): %v", err)
 	}
-	if parsedAdd.Address != "10.66.66.3/32" || parsedAdd.Name != "laptop" {
-		t.Fatalf("unexpected add-peer link profile: %+v", parsedAdd)
+	if parsedBeta.Address != "10.66.66.3/32" || parsedBeta.DNS != "8.8.8.8" {
+		t.Fatalf("parsedBeta = %+v", parsedBeta)
 	}
 
-	// List peers.
 	out.Reset()
 	if err := runServerSubcommand("list-peers", []string{"-config", cfgPath}, &out); err != nil {
 		t.Fatalf("list-peers: %v", err)
 	}
-	if !strings.Contains(out.String(), "phone\t10.66.66.2/32") || !strings.Contains(out.String(), "laptop\t10.66.66.3/32") {
-		t.Fatalf("unexpected list-peers output:\n%s", out.String())
+	if !strings.Contains(out.String(), "alpha") || !strings.Contains(out.String(), "beta") {
+		t.Fatalf("unexpected list output:\n%s", out.String())
 	}
-
-	// Duplicate peer name must fail save validation.
-	cfg, err := loadServerConfig(cfgPath)
-	if err != nil {
-		t.Fatalf("loadServerConfig: %v", err)
-	}
-	cfg.Peers = append(cfg.Peers, cfg.Peers[0])
-	if err := validateAndNormalizeServerConfig(cfg); err == nil {
-		t.Fatal("accepted duplicate peer name/key/address")
-	}
-
-	// Delete first peer.
-	out.Reset()
-	if err := runServerSubcommand("del-peer", []string{"-config", cfgPath, "-name", "phone"}, &out); err != nil {
+	if err := runServerSubcommand("del-peer", []string{"-config", cfgPath, "-name", "alpha"}, &out); err != nil {
 		t.Fatalf("del-peer: %v", err)
 	}
-	cfg, err = loadServerConfig(cfgPath)
+}
+
+func TestValidateServerConfigRejectsInvalidMTU(t *testing.T) {
+	priv, _, err := proto.GenerateX25519KeyPair()
 	if err != nil {
-		t.Fatalf("loadServerConfig after delete: %v", err)
+		t.Fatal(err)
 	}
-	if len(cfg.Peers) != 1 || cfg.Peers[0].Name != "laptop" {
-		t.Fatalf("unexpected remaining peers: %+v", cfg.Peers)
+	obfs, err := proto.GenerateObfsKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &ServerConfig{Listen: "0.0.0.0:56000", MTU: 500, ServerPrivateKey: priv, ObfsKey: obfs}
+	if err := validateAndNormalizeServerConfig(cfg); err == nil {
+		t.Fatal("expected invalid MTU error")
 	}
 }

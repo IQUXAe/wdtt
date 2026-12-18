@@ -3,267 +3,206 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
+	"io"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
-func testSessionKey(t *testing.T) []byte {
-	t.Helper()
-	encoded, err := proto.GenerateObfsKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := proto.ParseObfsKey(encoded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return key
+type mockTUN struct {
+	rx chan []byte
+	tx chan []byte
 }
 
-func TestHandleConnHelloKeepaliveAndWireGuardRelay(t *testing.T) {
-	wgMock, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+func newMockTUN() *mockTUN {
+	return &mockTUN{rx: make(chan []byte, 32), tx: make(chan []byte, 32)}
+}
+
+func (m *mockTUN) ReadPacket(buf []byte) (int, error) {
+	pkt, ok := <-m.rx
+	if !ok {
+		return 0, io.EOF
+	}
+	return copy(buf, pkt), nil
+}
+
+func (m *mockTUN) WritePacket(pkt []byte) error {
+	m.tx <- append([]byte(nil), pkt...)
+	return nil
+}
+
+func (m *mockTUN) Close() error {
+	close(m.rx)
+	return nil
+}
+
+func buildTestIPv4Packet(srcIP, dstIP [4]byte, tcp bool, srcPort, dstPort uint16, flags byte) []byte {
+	pkt := make([]byte, 40)
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], 40)
+	pkt[9] = 17
+	if tcp {
+		pkt[9] = 6
+	}
+	copy(pkt[12:16], srcIP[:])
+	copy(pkt[16:20], dstIP[:])
+	binary.BigEndian.PutUint16(pkt[20:22], srcPort)
+	binary.BigEndian.PutUint16(pkt[22:24], dstPort)
+	pkt[33] = flags
+	return pkt
+}
+
+func TestHandleConnHandshakeL3AndL4Echo(t *testing.T) {
+	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer wgMock.Close()
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
 
 	srvConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srvConn.Close()
-
 	cliConn, err := net.DialUDP("udp", nil, srvConn.LocalAddr().(*net.UDPAddr))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cliConn.Close()
 
-	obfsKey := testSessionKey(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	obfsStr, _ := proto.GenerateObfsKey()
+	obfsKey, _ := proto.ParseObfsKey(obfsStr)
+	srvPriv, srvPub, _ := proto.GenerateRawX25519KeyPair()
+	cliPriv, cliPub, _ := proto.GenerateRawX25519KeyPair()
+	cliEphPriv, cliEphPub, _ := proto.GenerateRawX25519KeyPair()
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		handleConn(ctx, srvConn, cliConn.LocalAddr(), wgMock.LocalAddr().String(), obfsKey)
-	}()
-
-	cfg := proto.NewObfsConfig()
-	state := proto.NewObfsState()
-	hello, err := proto.FormatHello("session_test_0123456789", proto.Worker{Slot: 1, Attempt: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wireHello, err := proto.SealControl(nil, obfsKey, hello, cfg, state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cliConn.Write(wireHello); err != nil {
-		t.Fatal(err)
-	}
-
-	readControl := func() []byte {
-		t.Helper()
-		buf := make([]byte, 2048)
-		out := make([]byte, 2048)
-		_ = cliConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		n, err := cliConn.Read(buf)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m, err := proto.OpenControl(obfsKey, buf[:n], out)
-		if err != nil {
-			t.Fatalf("OpenControl: %v", err)
-		}
-		return append([]byte(nil), out[:m]...)
-	}
-
-	if got := readControl(); !bytes.Equal(got, proto.HelloReplyOK) {
-		t.Fatalf("initial reply = %q, want %q", got, proto.HelloReplyOK)
-	}
-
-	// Duplicate hello should also yield OK.
-	if _, err := cliConn.Write(wireHello); err != nil {
-		t.Fatal(err)
-	}
-	if got := readControl(); !bytes.Equal(got, proto.HelloReplyOK) {
-		t.Fatalf("duplicate hello reply = %q, want %q", got, proto.HelloReplyOK)
-	}
-
-	// Keepalive ping/pong.
-	wireKA, err := proto.SealControl(nil, obfsKey, []byte{proto.KeepaliveByte}, cfg, state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cliConn.Write(wireKA); err != nil {
-		t.Fatal(err)
-	}
-	if got := readControl(); !bytes.Equal(got, []byte{proto.KeepaliveByte}) {
-		t.Fatalf("keepalive reply = %x, want %x", got, []byte{proto.KeepaliveByte})
-	}
-
-	// WireGuard transport data packet uplink + downlink.
-	wgPkt := make([]byte, 64)
-	binary.LittleEndian.PutUint32(wgPkt[:4], 4)
-	wgPkt[16] = 0x5A
-	wireData, err := proto.MaskData(nil, obfsKey, wgPkt, cfg, state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cliConn.Write(wireData); err != nil {
-		t.Fatal(err)
-	}
-
-	wgBuf := make([]byte, 256)
-	_ = wgMock.SetReadDeadline(time.Now().Add(2 * time.Second))
-	n, srcAddr, err := wgMock.ReadFromUDP(wgBuf)
-	if err != nil {
-		t.Fatalf("wgMock ReadFromUDP: %v", err)
-	}
-	if !bytes.Equal(wgBuf[:n], wgPkt) {
-		t.Fatalf("wgMock got mismatched payload")
-	}
-
-	// Downlink reply back from WG to client.
-	replyWG := make([]byte, 64)
-	binary.LittleEndian.PutUint32(replyWG[:4], 4)
-	replyWG[16] = 0xA5
-	if _, err := wgMock.WriteToUDP(replyWG, srcAddr); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 2048)
-	out := make([]byte, 2048)
-	_ = cliConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	dn, err := cliConn.Read(buf)
-	if err != nil {
-		t.Fatalf("client downlink read: %v", err)
-	}
-	dm, err := proto.UnmaskData(obfsKey, buf[:dn], out)
-	if err != nil || !bytes.Equal(out[:dm], replyWG) {
-		t.Fatalf("downlink mismatch: dm=%d err=%v", dm, err)
-	}
-
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handleConn did not exit after cancel")
-	}
-}
-
-func TestHandleConnDropsWrongKeySilently(t *testing.T) {
-	srvConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srvConn.Close()
-
-	cliConn, err := net.DialUDP("udp", nil, srvConn.LocalAddr().(*net.UDPAddr))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cliConn.Close()
-
-	serverKey := testSessionKey(t)
-	wrongKey := testSessionKey(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		handleConn(ctx, srvConn, cliConn.LocalAddr(), "127.0.0.1:56001", serverKey)
-	}()
-
-	hello, _ := proto.FormatHello("session_test_0123456789", proto.Worker{Slot: 1, Attempt: 1})
-	wire, _ := proto.SealControl(nil, wrongKey, hello, proto.NewObfsConfig(), proto.NewObfsState())
-	_, _ = cliConn.Write(wire)
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handleConn did not reject wrong key promptly")
-	}
-
-	buf := make([]byte, 256)
-	_ = cliConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	if _, err := cliConn.Read(buf); err == nil {
-		t.Fatal("server replied to wrong key (expected silent drop)")
-	}
-}
-
-func TestHandleConnRetiresWhenNewerHelloArrivesOnSameAddr(t *testing.T) {
-	wgMock, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer wgMock.Close()
-
-	listener, err := listenOpportunisticUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, opportunisticUDPListenConfig{
-		AcceptFilter: proto.IsControlPacket,
+	peers := newPeerRegistry(&ServerConfig{
+		Peers: []PeerConfig{{Name: "p1", PublicKey: base64.StdEncoding.EncodeToString(cliPub[:]), Address: "10.66.66.2/32"}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-
-	cliConn, err := net.DialUDP("udp", nil, listener.Addr().(*net.UDPAddr))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cliConn.Close()
-
-	obfsKey := testSessionKey(t)
+	tun := newMockTUN()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go readTUNLoop(ctx, tun)
 
-	go acceptClientLoop(ctx, listener, wgMock.LocalAddr().String(), obfsKey)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleConn(ctx, srvConn, cliConn.LocalAddr(), tun, peers, srvPriv[:], obfsKey)
+	}()
 
-	cfg := proto.NewObfsConfig()
-	state := proto.NewObfsState()
-	const sid = "session_reconnect_012345"
-
-	sendHello := func(attempt uint64) {
-		hello, hErr := proto.FormatHello(sid, proto.Worker{Slot: 1, Attempt: attempt})
-		if hErr != nil {
-			t.Fatal(hErr)
-		}
-		wire, sErr := proto.SealControl(nil, obfsKey, hello, cfg, state)
-		if sErr != nil {
-			t.Fatal(sErr)
-		}
-		if _, wErr := cliConn.Write(wire); wErr != nil {
-			t.Fatal(wErr)
-		}
+	const sid = "cake_session_0123456789"
+	hello, err := proto.FormatClientHello(sid, 1, 1, cliPriv[:], srvPub[:], cliEphPub[:], proto.PreferredCipherCaps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlCfg := proto.NewControlConfig()
+	wireHello, err := proto.SealControl(nil, obfsKey, hello, ctrlCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cliConn.Write(wireHello); err != nil {
+		t.Fatal(err)
 	}
 
-	readOK := func() {
-		t.Helper()
-		buf := make([]byte, 2048)
-		out := make([]byte, 2048)
-		_ = cliConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		n, rErr := cliConn.Read(buf)
+	buf := make([]byte, 2048)
+	_ = cliConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := cliConn.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := proto.OpenControl(obfsKey, buf[:n], make([]byte, 2048))
+	if err != nil {
+		t.Fatal(err)
+	}
+	suite, sEphPub, ok := proto.ParseServerHelloOK(reply)
+	if !ok {
+		t.Fatal("ParseServerHelloOK failed")
+	}
+	keys, err := proto.DeriveClientSession(suite, cliPriv[:], cliEphPriv[:], srvPub[:], sEphPub, obfsKey, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wc, err := proto.NewWorkerCipher(keys, 1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Uplink L3 packet -> written to TUN.
+	ipUp := buildTestIPv4Packet([4]byte{10, 66, 66, 2}, [4]byte{1, 1, 1, 1}, true, 50001, 443, 0x10)
+	frameUp := proto.AppendFrame(nil, proto.FrameL3IP, proto.ComputeFlowID(ipUp), ipUp, false)
+	sealedUp, _ := proto.SealDataInto(nil, 0, wc, frameUp)
+	if _, err := cliConn.Write(sealedUp); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case gotTUN := <-tun.tx:
+		if !bytes.Equal(gotTUN, ipUp) {
+			t.Fatalf("TUN got %x, want %x", gotTUN, ipUp)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for L3 packet on mock TUN")
+	}
+
+	// Downlink L3 packet via TUN -> received by client.
+	ipDown := buildTestIPv4Packet([4]byte{1, 1, 1, 1}, [4]byte{10, 66, 66, 2}, true, 443, 50001, 0x18)
+	tun.rx <- ipDown
+
+	// Also open L4 TCP stream to local echo server.
+	ap := netip.MustParseAddrPort(echoLn.Addr().String())
+	var l4Buf []byte
+	l4Buf = proto.AppendFrame(l4Buf, proto.FrameL4Open, 99, proto.EncodeL4Open(nil, 6, ap), true)
+	var seqPayload [12]byte
+	copy(seqPayload[4:], "cake-l4!")
+	l4Buf = proto.AppendFrame(l4Buf, proto.FrameL4Data, 99, seqPayload[:], true)
+	sealedL4, _ := proto.SealDataInto(nil, 0, wc, l4Buf)
+	_, _ = cliConn.Write(sealedL4)
+
+	var gotL3Down, gotL4Echo bool
+	deadline := time.Now().Add(2 * time.Second)
+	plainDst := make([]byte, 2048)
+	for !(gotL3Down && gotL4Echo) && time.Now().Before(deadline) {
+		_ = cliConn.SetReadDeadline(time.Now().Add(time.Second))
+		rn, rErr := cliConn.Read(buf)
 		if rErr != nil {
-			t.Fatalf("read hello OK: %v", rErr)
+			t.Fatal(rErr)
 		}
-		m, oErr := proto.OpenControl(obfsKey, buf[:n], out)
-		if oErr != nil || !bytes.Equal(out[:m], proto.HelloReplyOK) {
-			t.Fatalf("unexpected hello reply: err=%v got=%q", oErr, out[:m])
+		if proto.IsControlPacket(buf[:rn]) {
+			continue
 		}
+		plain, _, oErr := proto.OpenDataPacket(wc, buf[:rn], plainDst)
+		if oErr != nil {
+			continue
+		}
+		_ = proto.ForEachFrame(plain, func(ft uint8, flowID uint32, payload []byte) error {
+			if ft == proto.FrameL3IP && bytes.Equal(payload, ipDown) {
+				gotL3Down = true
+			}
+			if ft == proto.FrameL4Data && flowID == 99 && len(payload) > 4 && string(payload[4:]) == "cake-l4!" {
+				gotL4Echo = true
+			}
+			return nil
+		})
 	}
-
-	sendHello(1)
-	readOK()
-
-	// Send newer hello attempt from the exact same client UDP address.
-	// Old handleConn retires on the first packet; the retry immediately re-attaches.
-	sendHello(2)
-	time.Sleep(30 * time.Millisecond)
-	sendHello(2)
-	readOK()
+	if !gotL3Down || !gotL4Echo {
+		t.Fatalf("missing expected frames: l3=%v l4=%v", gotL3Down, gotL4Echo)
+	}
+	cancel()
+	<-done
 }

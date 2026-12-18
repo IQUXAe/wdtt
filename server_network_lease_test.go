@@ -38,12 +38,12 @@ func newNetworkLeaseFixture(t *testing.T) *networkLeaseFixture {
 		interfaces: func() ([]serverNetworkInterface, error) {
 			a := []serverNetworkInterface{{name: "eth0", index: 1, up: true, hasIPv4: true}}
 			if f.interfacePresent {
-				a = append(a, serverNetworkInterface{name: "wdtt0", index: 2, up: true, hasIPv4: true})
+				a = append(a, serverNetworkInterface{name: "cake0", index: 2, up: true, hasIPv4: true})
 			}
 			return a, nil
 		},
 		readFile: func(path string) ([]byte, error) {
-			if path == "/sys/class/net/wdtt0/ifalias" {
+			if path == "/sys/class/net/cake0/ifalias" {
 				return []byte(f.alias), nil
 			}
 			v, ok := f.values[path]
@@ -84,18 +84,18 @@ func (f *networkLeaseFixture) run(input, name string, args ...string) (string, e
 		switch strings.Join(args, " ") {
 		case "-4 route show default", "-4 route show table all":
 			return "default via 192.0.2.1 dev eth0", nil
-		case "link del dev wdtt0":
+		case "link del dev cake0":
 			f.interfacePresent = false
 			return "", nil
-		case "-j link show dev wdtt0":
+		case "-j link show dev cake0":
 			data, err := json.Marshal([]map[string]any{{"ifindex": 2, "ifalias": f.alias}})
 			return string(data), err
 		}
-		if len(args) == 7 && strings.Join(args[:6], " ") == "link set dev wdtt0 alias" {
+		if len(args) == 7 && strings.Join(args[:6], " ") == "link set dev cake0 alias" {
 			f.alias = args[6]
 			return "", nil
 		}
-		if len(args) == 6 && strings.Join(args[:5], " ") == "link set dev wdtt0 alias" {
+		if len(args) == 6 && strings.Join(args[:5], " ") == "link set dev cake0 alias" {
 			f.alias = args[5]
 			return "", nil
 		}
@@ -156,7 +156,7 @@ func (f *networkLeaseFixture) start() *serverNetworkLease {
 	if err := f.system.enableForwarding(); err != nil {
 		f.t.Fatal(err)
 	}
-	if err := f.system.setupIPTables("eth0", "wdtt0"); err != nil {
+	if err := f.system.setupIPTables("eth0", "cake0"); err != nil {
 		f.t.Fatal(err)
 	}
 	if err := f.system.setupServerInput("iptables", [2]int{56000, 56001}); err != nil {

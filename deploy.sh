@@ -1,66 +1,63 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN_PATH="/usr/local/bin/wdtt-server"
-CONFIG_PATH="/etc/wdtt/config.json"
-SERVICE_PATH="/etc/systemd/system/wdtt.service"
-SYSCTL_PATH="/etc/sysctl.d/99-wdtt.conf"
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN_PATH="/usr/local/bin/cake-server"
+CONFIG_PATH="/etc/cake/config.json"
+SERVICE_PATH="/etc/systemd/system/cake.service"
+SYSCTL_PATH="/etc/sysctl.d/99-cake.conf"
 
 usage() {
   cat <<'EOF'
 Usage:
   sudo ./deploy.sh install [options]
-      --host <domain-or-ip>   Public domain or IPv4 for client links (auto-detected if omitted)
-      --port <port>           Server UDP listen port (default: 56000)
-      --wg-port <port>        Internal WireGuard UDP port (default: 56001)
-      --wg-mtu <num>          Server WireGuard interface MTU (default: 1360)
-      --wg-backend <mode>     auto | kernel | userspace (default: auto)
-      --manage-input          Restrict firewall UDP input rules to WDTT ports
-      --peer <name>           Initial peer name (default: default)
-      --dns <ip>              Default DNS in initial client link (default: 1.1.1.1)
-      --mtu <num>             Default MTU in initial client link (default: 1360)
-      --bin <path>            Use prebuilt wdtt-server binary instead of building with Go
-
   sudo ./deploy.sh add-peer <name> [--host <domain-or-ip>] [--port <port>] [--dns 1.1.1.1] [--mtu 1360]
   sudo ./deploy.sh del-peer <name>
   sudo ./deploy.sh list-peers
-  sudo ./deploy.sh update [--bin /path/to/wdtt-server]
+  sudo ./deploy.sh update [--bin <path-to-cake-server>]
   sudo ./deploy.sh uninstall [--purge]
+
+Install options:
+  --host <domain-or-ip>   Public IP or domain written into cake:// links (auto-detected if omitted)
+  --port <port>           Public UDP listen port (default: 56000)
+  --mtu <mtu>             Server TUN and client link MTU (default: 1360)
+  --manage-input          Let cake-server manage INPUT firewall rules for its UDP port
+  --peer <name>           Initial peer name (default: default)
+  --dns <ip>              Client DNS written into initial cake:// link (default: 1.1.1.1)
+  --bin <path>            Prebuilt cake-server binary (skips Go compilation if Go is not installed)
 EOF
 }
 
 require_root() {
-  if [[ ${EUID} -ne 0 ]]; then
-    echo "Error: run this script as root (sudo)" >&2
+  if [[ "${EUID}" -ne 0 ]]; then
+    echo "Error: run with sudo or as root" >&2
     exit 1
   fi
 }
 
 require_systemd() {
   if ! command -v systemctl >/dev/null 2>&1 || [[ ! -d /run/systemd/system ]]; then
-    echo "Error: systemd is required on this host" >&2
+    echo "Error: systemd is required for install/update" >&2
     exit 1
   fi
 }
 
 detect_public_host() {
   local ip=""
-  if command -v curl >/dev/null 2>&1; then
-    ip="$(curl -4fsSL --max-time 4 https://api.ipify.org 2>/dev/null || true)"
-  elif command -v wget >/dev/null 2>&1; then
-    ip="$(wget -qO- -T 4 https://api.ipify.org 2>/dev/null || true)"
-  fi
-  if [[ -z "${ip}" ]] && command -v ip >/dev/null 2>&1; then
-    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}' || true)"
-  fi
-  echo "${ip}"
+  for url in "https://api.ipify.org" "https://ifconfig.me/ip" "https://ipv4.icanhazip.com"; do
+    ip="$(curl -4fsS --max-time 4 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "${ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      printf '%s\n' "${ip}"
+      return 0
+    fi
+  done
+  return 1
 }
 
 install_binary() {
   local src_bin="$1"
   local tmp_bin
-  tmp_bin="$(mktemp /tmp/wdtt-server.XXXXXX)"
+  tmp_bin="$(mktemp /tmp/cake-server.XXXXXX)"
   trap 'rm -f "${tmp_bin:-}"' RETURN
 
   if [[ -n "${src_bin}" ]]; then
@@ -87,7 +84,7 @@ install_binary() {
 print_qr_from_output() {
   local text="$1"
   local link
-  link="$(printf '%s\n' "${text}" | grep -m1 '^wdtt://' || true)"
+  link="$(printf '%s\n' "${text}" | grep -m1 '^cake://' || true)"
   if [[ -n "${link}" ]] && command -v qrencode >/dev/null 2>&1; then
     echo
     qrencode -t ANSIUTF8 "${link}"
@@ -97,7 +94,7 @@ print_qr_from_output() {
 write_service() {
   cat >"${SERVICE_PATH}" <<EOF
 [Unit]
-Description=WDTT Static-Key WireGuard over TURN Tunnel Server
+Description=Cake Single-Pass Multipath Tunnel Server
 After=network-online.target
 Wants=network-online.target
 
@@ -141,20 +138,17 @@ EOF
 }
 
 cmd_install() {
-  local host="" port="56000" wg_port="56001" wg_mtu="1360" wg_backend="auto"
-  local manage_input="false" peer="default" dns="1.1.1.1" mtu="1360" src_bin=""
+  local host="" port="56000" mtu="1360"
+  local manage_input="false" peer="default" dns="1.1.1.1" src_bin=""
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --host) host="${2:?missing --host}"; shift 2 ;;
       --port) port="${2:?missing --port}"; shift 2 ;;
-      --wg-port) wg_port="${2:?missing --wg-port}"; shift 2 ;;
-      --wg-mtu) wg_mtu="${2:?missing --wg-mtu}"; shift 2 ;;
-      --wg-backend) wg_backend="${2:?missing --wg-backend}"; shift 2 ;;
+      --mtu) mtu="${2:?missing --mtu}"; shift 2 ;;
       --manage-input) manage_input="true"; shift ;;
       --peer) peer="${2:?missing --peer}"; shift 2 ;;
       --dns) dns="${2:?missing --dns}"; shift 2 ;;
-      --mtu) mtu="${2:?missing --mtu}"; shift 2 ;;
       --bin) src_bin="${2:?missing --bin}"; shift 2 ;;
       *) echo "Unknown option for install: $1" >&2; usage; exit 1 ;;
     esac
@@ -177,14 +171,11 @@ cmd_install() {
     init_out="$("${BIN_PATH}" init \
       -config "${CONFIG_PATH}" \
       -listen "0.0.0.0:${port}" \
-      -wg-port "${wg_port}" \
-      -wg-mtu "${wg_mtu}" \
-      -wg-backend "${wg_backend}" \
+      -mtu "${mtu}" \
       -manage-input="${manage_input}" \
       -host "${host}" \
       -peer "${peer}" \
-      -dns "${dns}" \
-      -mtu "${mtu}")"
+      -dns "${dns}")"
     printf '%s\n' "${init_out}"
   else
     echo "Existing config kept at ${CONFIG_PATH}"
@@ -193,14 +184,14 @@ cmd_install() {
   tune_udp_buffers
   write_service
   systemctl daemon-reload
-  systemctl enable --now wdtt
-  if ! systemctl is-active --quiet wdtt; then
-    echo "Error: wdtt.service failed to start" >&2
-    systemctl status wdtt --no-pager || true
+  systemctl enable --now cake
+  if ! systemctl is-active --quiet cake; then
+    echo "Error: cake.service failed to start" >&2
+    systemctl status cake --no-pager || true
     exit 1
   fi
 
-  echo "Service started: wdtt.service"
+  echo "Service started: cake.service"
   print_qr_from_output "${init_out}"
 }
 
@@ -240,8 +231,8 @@ cmd_add_peer() {
     -port "${port}" \
     -dns "${dns}" \
     -mtu "${mtu}")"
-  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet wdtt 2>/dev/null; then
-    systemctl reload wdtt
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet cake 2>/dev/null; then
+    systemctl reload cake
   fi
   printf '%s\n' "${out}"
   print_qr_from_output "${out}"
@@ -255,8 +246,8 @@ cmd_del_peer() {
   fi
   require_root
   "${BIN_PATH}" del-peer -config "${CONFIG_PATH}" -name "${name}"
-  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet wdtt 2>/dev/null; then
-    systemctl reload wdtt
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet cake 2>/dev/null; then
+    systemctl reload cake
   fi
 }
 
@@ -270,15 +261,17 @@ cmd_update() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --bin) src_bin="${2:?missing --bin}"; shift 2 ;;
-      *) echo "Unknown option for update: $1" >&2; exit 1 ;;
+      *) echo "Unknown option for update: $1" >&2; usage; exit 1 ;;
     esac
   done
   require_root
   require_systemd
   install_binary "${src_bin}"
+  write_service
+  systemctl daemon-reload
   tune_udp_buffers
-  systemctl restart wdtt
-  systemctl is-active wdtt
+  systemctl restart cake
+  systemctl is-active cake
 }
 
 cmd_uninstall() {
@@ -291,7 +284,7 @@ cmd_uninstall() {
   done
   require_root
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now wdtt 2>/dev/null || true
+    systemctl disable --now cake 2>/dev/null || true
     rm -f "${SERVICE_PATH}"
     systemctl daemon-reload 2>/dev/null || true
   fi
@@ -300,14 +293,14 @@ cmd_uninstall() {
     rm -f "${BIN_PATH}"
   fi
   if [[ "${purge}" == "true" ]]; then
-    rm -rf /etc/wdtt
+    rm -rf /etc/cake
     rm -f "${SYSCTL_PATH}"
     if command -v sysctl >/dev/null 2>&1; then
       sysctl --system >/dev/null 2>&1 || true
     fi
-    echo "Removed wdtt-server, service unit, sysctl tuning, and /etc/wdtt"
+    echo "Removed cake-server, service unit, sysctl tuning, and /etc/cake"
   else
-    echo "Removed wdtt-server and service unit (kept /etc/wdtt)"
+    echo "Removed cake-server and service unit (kept /etc/cake)"
   fi
 }
 

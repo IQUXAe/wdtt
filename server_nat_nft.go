@@ -67,16 +67,16 @@ func (system serverNetwork) appendNFTChainPlan(batch *strings.Builder, state []s
 	tableExists, chainExists := false, false
 	var all, managed []serverNFTObject
 	for _, object := range state {
-		if object.Table != nil && object.Table.Family == plan.family && object.Table.Name == "wdtt" {
+		if object.Table != nil && object.Table.Family == plan.family && object.Table.Name == "cake" {
 			tableExists = true
 		}
-		if chain := object.Chain; chain != nil && chain.Family == plan.family && chain.Table == "wdtt" && chain.Name == plan.chain {
+		if chain := object.Chain; chain != nil && chain.Family == plan.family && chain.Table == "cake" && chain.Name == plan.chain {
 			if chain.Type != plan.kind || chain.Hook != plan.chain || chain.Prio != plan.priority || chain.Policy != "accept" {
-				return fmt.Errorf("несовместимая цепочка nft %s/wdtt/%s", plan.family, plan.chain)
+				return fmt.Errorf("несовместимая цепочка nft %s/cake/%s", plan.family, plan.chain)
 			}
 			chainExists = true
 		}
-		if rule := object.Rule; rule != nil && rule.Family == plan.family && rule.Table == "wdtt" && rule.Chain == plan.chain {
+		if rule := object.Rule; rule != nil && rule.Family == plan.family && rule.Table == "cake" && rule.Chain == plan.chain {
 			all = append(all, object)
 			if (rule.Comment == "" || rule.Comment == serverFirewallComment) && managedNFTExpression(rule.Expr, plan.chain, wgIface) {
 				managed = append(managed, object)
@@ -93,19 +93,19 @@ func (system serverNetwork) appendNFTChainPlan(batch *strings.Builder, state []s
 		return nil
 	}
 	if !tableExists {
-		fmt.Fprintf(batch, "add table %s wdtt\n", plan.family)
+		fmt.Fprintf(batch, "add table %s cake\n", plan.family)
 	}
 	if !chainExists {
-		fmt.Fprintf(batch, "add chain %s wdtt %s { type %s hook %s priority %d; policy accept; }\n", plan.family, plan.chain, plan.kind, plan.chain, plan.priority)
+		fmt.Fprintf(batch, "add chain %s cake %s { type %s hook %s priority %d; policy accept; }\n", plan.family, plan.chain, plan.kind, plan.chain, plan.priority)
 	}
 	for _, object := range managed {
 		if object.Rule.Handle == 0 {
 			return errors.New("правило nftables не содержит handle")
 		}
-		fmt.Fprintf(batch, "delete rule %s wdtt %s handle %d\n", plan.family, plan.chain, object.Rule.Handle)
+		fmt.Fprintf(batch, "delete rule %s cake %s handle %d\n", plan.family, plan.chain, object.Rule.Handle)
 	}
 	for i := len(plan.text) - 1; i >= 0; i-- {
-		fmt.Fprintf(batch, "insert rule %s wdtt %s %s comment %q\n", plan.family, plan.chain, plan.text[i], serverFirewallComment)
+		fmt.Fprintf(batch, "insert rule %s cake %s %s comment %q\n", plan.family, plan.chain, plan.text[i], serverFirewallComment)
 	}
 	return nil
 }

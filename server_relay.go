@@ -1,102 +1,81 @@
 package main
 
 import (
+	"context"
+	"crypto/subtle"
 	"errors"
 	"net"
-	"runtime"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/net/ipv4"
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
-const (
-	wgRelayDownlinkBuf    = 512
-	wgRelaySoftQueueLimit = 64
-	wgRelayReadBatchSize  = 64
-	wgRelaySocketBufSize  = 4 * 1024 * 1024
-)
+type cakeRelay struct {
+	sessionID  string
+	clientPub  [proto.X25519KeyLen]byte
+	clientAddr [4]byte
+	sEphPriv   [proto.X25519KeyLen]byte
+	sEphPub    [proto.X25519KeyLen]byte
 
-type deviceWGRelay struct {
-	lastOrderReportNs atomic.Int64
-	uplinkOrder       proto.TransportOrder
-	key               string
-	conn              *net.UDPConn
-	isIPv4            bool
-	mu                sync.Mutex
-	attachments       map[*deviceWGAttachment]struct{}
-	bySlot            map[uint32]*deviceWGAttachment
-	maxAttempt        map[uint32]uint64
-	order             []*deviceWGAttachment
-	rrIndex           int
-	rrCount           int
-	closed            bool
-	closedFlag        atomic.Bool
+	tun      tunDevice
+	streams  *streamManager
+	flowPins *proto.FlowPinTable
+
+	mu          sync.Mutex
+	attachments map[*cakeAttachment]struct{}
+	bySlot      map[uint16]*cakeAttachment
+	maxAttempt  map[uint16]uint64
+	order       []*cakeAttachment
+	closed      bool
+	closedFlag  atomic.Bool
 }
 
-var deviceWGRelays = struct {
+var cakeRelays = struct {
 	sync.Mutex
-	byKey map[string]*deviceWGRelay
-}{byKey: make(map[string]*deviceWGRelay)}
-
-func getOrCreateWGRelayLocked(key, wgEndpoint string) (*deviceWGRelay, bool, error) {
-	if relay := deviceWGRelays.byKey[key]; relay != nil {
-		return relay, false, nil
-	}
-	remote, err := net.ResolveUDPAddr("udp", wgEndpoint)
-	if err != nil {
-		return nil, false, err
-	}
-	conn, err := net.DialUDP("udp", nil, remote)
-	if err != nil {
-		return nil, false, err
-	}
-	_ = conn.SetReadBuffer(wgRelaySocketBufSize)
-	_ = conn.SetWriteBuffer(wgRelaySocketBufSize)
-	relay := &deviceWGRelay{
-		key:         key,
-		conn:        conn,
-		isIPv4:      remote.IP != nil && remote.IP.To4() != nil,
-		attachments: make(map[*deviceWGAttachment]struct{}),
-		bySlot:      make(map[uint32]*deviceWGAttachment),
-		maxAttempt:  make(map[uint32]uint64),
-	}
-	deviceWGRelays.byKey[key] = relay
-	go relay.readLoop()
-	return relay, true, nil
+	bySession map[string]*cakeRelay
+	byIP      map[[4]byte]*cakeRelay
+}{
+	bySession: make(map[string]*cakeRelay),
+	byIP:      make(map[[4]byte]*cakeRelay),
 }
 
-func acquireDeviceWGRelay(
-	sessionID, wgEndpoint string,
-	worker proto.Worker,
+func acquireCakeRelay(
+	parentCtx context.Context,
+	tun tunDevice,
+	sessionID string,
+	clientPub [proto.X25519KeyLen]byte,
+	clientAddr [4]byte,
+	slot uint16,
+	attempt uint64,
 	clientConn net.PacketConn,
-) (*deviceWGRelay, *deviceWGAttachment, error) {
-	key := sessionID + "\x00" + wgEndpoint
-	deviceWGRelays.Lock()
-	defer deviceWGRelays.Unlock()
+) (*cakeRelay, *cakeAttachment, error) {
+	cakeRelays.Lock()
+	defer cakeRelays.Unlock()
 
-	relay, created, err := getOrCreateWGRelayLocked(key, wgEndpoint)
+	relay, err := getOrCreateRelayLocked(parentCtx, tun, sessionID, clientPub, clientAddr)
 	if err != nil {
 		return nil, nil, err
 	}
+	if subtle.ConstantTimeCompare(relay.clientPub[:], clientPub[:]) != 1 || relay.clientAddr != clientAddr {
+		return nil, nil, errors.New("session key mismatch")
+	}
 
-	attachment := &deviceWGAttachment{
-		slot:       worker.Slot,
-		attempt:    worker.Attempt,
+	attachment := &cakeAttachment{
+		slot:       slot,
+		attempt:    attempt,
 		conn:       clientConn,
-		downstream: make(chan []byte, wgRelayDownlinkBuf),
+		downstream: make(chan []byte, cakeDownlinkBuf),
 	}
 	if proto.MetricsEnabled.Load() {
-		attachment.queue = proto.NewTransportQueue(wgRelayDownlinkBuf)
+		attachment.queue = proto.NewTransportQueue(cakeDownlinkBuf)
 	}
 
-	retiredConn, err := relay.attachWorker(worker, attachment)
+	retiredConn, err := relay.attachWorker(slot, attempt, attachment)
 	if err != nil {
-		if created {
-			relay.closeIfUnusedLocked(deviceWGRelays.byKey)
-		}
+		relay.closeIfUnusedLocked(cakeRelays.bySession, cakeRelays.byIP)
 		return nil, nil, err
 	}
 	if retiredConn != nil {
@@ -105,219 +84,237 @@ func acquireDeviceWGRelay(
 	return relay, attachment, nil
 }
 
-func (relay *deviceWGRelay) attachWorker(worker proto.Worker, attachment *deviceWGAttachment) (net.PacketConn, error) {
+func getOrCreateRelayLocked(
+	parentCtx context.Context,
+	tun tunDevice,
+	sessionID string,
+	clientPub [proto.X25519KeyLen]byte,
+	clientAddr [4]byte,
+) (*cakeRelay, error) {
+	if r := cakeRelays.bySession[sessionID]; r != nil {
+		return r, nil
+	}
+	ephPriv, ephPub, err := proto.GenerateRawX25519KeyPair()
+	if err != nil {
+		return nil, err
+	}
+	relay := &cakeRelay{
+		sessionID:   sessionID,
+		clientPub:   clientPub,
+		clientAddr:  clientAddr,
+		sEphPriv:    ephPriv,
+		sEphPub:     ephPub,
+		tun:         tun,
+		flowPins:    proto.NewFlowPinTable(),
+		attachments: make(map[*cakeAttachment]struct{}),
+		bySlot:      make(map[uint16]*cakeAttachment),
+		maxAttempt:  make(map[uint16]uint64),
+	}
+	relay.streams = newStreamManager(parentCtx, relay)
+	cakeRelays.bySession[sessionID] = relay
+	if clientAddr != ([4]byte{}) {
+		cakeRelays.byIP[clientAddr] = relay
+	}
+	return relay, nil
+}
+
+func (r *cakeRelay) attachWorker(slot uint16, attempt uint64, att *cakeAttachment) (net.PacketConn, error) {
 	var retiredConn net.PacketConn
-	relay.mu.Lock()
-	defer relay.mu.Unlock()
-	if worker.Valid() {
-		prevAttempt := relay.maxAttempt[worker.Slot]
-		if worker.Attempt < prevAttempt || (worker.Attempt == prevAttempt && relay.bySlot[worker.Slot] != nil) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if slot > 0 {
+		prevAttempt := r.maxAttempt[slot]
+		if attempt < prevAttempt || (attempt == prevAttempt && r.bySlot[slot] != nil) {
 			return nil, errors.New("stale worker attempt")
 		}
-		if old := relay.bySlot[worker.Slot]; old != nil {
+		if old := r.bySlot[slot]; old != nil {
 			old.retired.Store(true)
 			retiredConn = old.conn
-			relay.removeAttachmentLocked(old)
+			r.removeAttachmentLocked(old)
 		}
-		relay.maxAttempt[worker.Slot] = worker.Attempt
-		relay.bySlot[worker.Slot] = attachment
+		r.maxAttempt[slot] = attempt
+		r.bySlot[slot] = att
 	}
-	relay.attachments[attachment] = struct{}{}
-	relay.order = append(relay.order, attachment)
+	r.attachments[att] = struct{}{}
+	r.order = append(r.order, att)
 	return retiredConn, nil
 }
 
-func (relay *deviceWGRelay) closeIfUnusedLocked(registry map[string]*deviceWGRelay) {
-	relay.mu.Lock()
-	empty := len(relay.attachments) == 0
-	if empty && !relay.closed {
-		relay.closed = true
-		relay.closedFlag.Store(true)
-		_ = relay.conn.Close()
+func (r *cakeRelay) closeIfUnusedLocked(bySession map[string]*cakeRelay, byIP map[[4]byte]*cakeRelay) {
+	r.mu.Lock()
+	empty := len(r.attachments) == 0
+	if empty && !r.closed {
+		r.closed = true
+		r.closedFlag.Store(true)
 	}
-	relay.mu.Unlock()
-	if empty && registry[relay.key] == relay {
-		delete(registry, relay.key)
+	r.mu.Unlock()
+	if empty {
+		if r.streams != nil {
+			r.streams.close()
+		}
+		if bySession[r.sessionID] == r {
+			delete(bySession, r.sessionID)
+		}
+		if byIP[r.clientAddr] == r {
+			delete(byIP, r.clientAddr)
+		}
 	}
 }
 
-func (relay *deviceWGRelay) removeAttachmentLocked(attachment *deviceWGAttachment) {
-	delete(relay.attachments, attachment)
-	attachment.drainDownlink()
-	for i, candidate := range relay.order {
-		if candidate == attachment {
-			relay.order = append(relay.order[:i], relay.order[i+1:]...)
+func (r *cakeRelay) removeAttachmentLocked(att *cakeAttachment) {
+	delete(r.attachments, att)
+	att.drainDownlink()
+	for i, c := range r.order {
+		if c == att {
+			r.order = append(r.order[:i], r.order[i+1:]...)
 			break
 		}
 	}
-	if len(relay.order) == 0 {
-		relay.rrIndex = 0
-		relay.rrCount = 0
-	} else {
-		relay.rrIndex %= len(relay.order)
-	}
 }
 
-func (relay *deviceWGRelay) release(attachment *deviceWGAttachment) {
-	if relay == nil || attachment == nil {
+func (r *cakeRelay) release(att *cakeAttachment) {
+	if r == nil || att == nil {
 		return
 	}
-	deviceWGRelays.Lock()
-	defer deviceWGRelays.Unlock()
-	relay.mu.Lock()
-	attachment.retired.Store(true)
-	if attachment.slot != 0 && relay.bySlot[attachment.slot] == attachment {
-		delete(relay.bySlot, attachment.slot)
+	cakeRelays.Lock()
+	defer cakeRelays.Unlock()
+	r.mu.Lock()
+	att.retired.Store(true)
+	if att.slot != 0 && r.bySlot[att.slot] == att {
+		delete(r.bySlot, att.slot)
 	}
-	relay.removeAttachmentLocked(attachment)
-	empty := len(relay.attachments) == 0
-	if empty && !relay.closed {
-		relay.uplinkOrder.Report("server_uplink")
-		relay.closed = true
-		relay.closedFlag.Store(true)
-		_ = relay.conn.Close()
-	}
-	relay.mu.Unlock()
-	if empty && deviceWGRelays.byKey[relay.key] == relay {
-		delete(deviceWGRelays.byKey, relay.key)
-	}
+	r.removeAttachmentLocked(att)
+	r.mu.Unlock()
+	r.closeIfUnusedLocked(cakeRelays.bySession, cakeRelays.byIP)
 }
 
-func (relay *deviceWGRelay) writeFrom(attachment *deviceWGAttachment, packet []byte) error {
-	if relay.closedFlag.Load() || attachment.isRetired() {
-		return net.ErrClosed
-	}
-	if proto.MetricsEnabled.Load() {
-		relay.uplinkOrder.Observe(packet)
-		nowNs := time.Now().UnixNano()
-		lastNs := relay.lastOrderReportNs.Load()
-		if nowNs-lastNs >= int64(5*time.Second) && relay.lastOrderReportNs.CompareAndSwap(lastNs, nowNs) {
-			relay.uplinkOrder.Report("server_uplink")
-		}
-	}
-	_, err := relay.conn.Write(packet)
-	return err
-}
-
-func (relay *deviceWGRelay) minAttachmentRTTLocked(maxTier proto.PathTier) int64 {
-	var minRTT int64
-	for _, candidate := range relay.order {
-		if _, attached := relay.attachments[candidate]; !attached || candidate.isRetired() {
-			continue
-		}
-		if proto.PathTier(candidate.tier.Load()) > maxTier {
-			continue
-		}
-		if rtt := candidate.rttNs.Load(); rtt > 0 && (minRTT == 0 || rtt < minRTT) {
-			minRTT = rtt
-		}
-	}
-	return minRTT
-}
-
-func (relay *deviceWGRelay) tryDispatchPass(
-	pkt []byte,
-	idx, nw, maxDepth int,
-	minRTTNs int64,
-	maxTier proto.PathTier,
-) bool {
-	for offset := 0; offset < nw; offset++ {
-		candidateIdx := (idx + offset) % nw
-		candidate := relay.order[candidateIdx]
-		if _, attached := relay.attachments[candidate]; !attached || candidate.isRetired() {
-			continue
-		}
-		if proto.PathTier(candidate.tier.Load()) > maxTier {
-			continue
-		}
-		if maxDepth > 0 && candidate.queueDepth() >= maxDepth {
-			continue
-		}
-		if minRTTNs > 0 && !proto.WithinFastRTT(candidate.rttNs.Load(), minRTTNs) {
-			continue
-		}
-		if candidate.offerData(pkt) {
-			proto.AdvanceMultipathRR(&relay.rrIndex, &relay.rrCount, offset, candidateIdx, nw, proto.MultipathRelayChunk)
-			return true
-		}
-	}
-	return false
-}
-
-func (relay *deviceWGRelay) dispatchPacket(packet []byte) {
-	pkt := proto.GetPacketBuf(len(packet))
-	copy(pkt, packet)
-
-	relay.mu.Lock()
-	if relay.closed || len(relay.order) == 0 {
-		relay.mu.Unlock()
-		proto.PutPacketBuf(pkt)
+func (r *cakeRelay) writeTUN(ipPacket []byte) {
+	if r.closedFlag.Load() || r.tun == nil || len(ipPacket) < 20 || ipPacket[0]>>4 != 4 {
 		return
 	}
-
-	nw := len(relay.order)
-	idx := relay.rrIndex % nw
-	minUDPRTT := relay.minAttachmentRTTLocked(proto.PathTierUDP)
-	minAnyRTT := relay.minAttachmentRTTLocked(proto.PathTierStream)
-
-	// Prefer low-RTT UDP paths first so slow or TCP-fallback TURN workers do
-	// not induce packet reordering inside the same WireGuard stream.
-	sent := relay.tryDispatchPass(pkt, idx, nw, wgRelaySoftQueueLimit, minUDPRTT, proto.PathTierUDP)
-	if !sent && minUDPRTT > 0 {
-		sent = relay.tryDispatchPass(pkt, idx, nw, wgRelaySoftQueueLimit, 0, proto.PathTierUDP)
-	}
-	if !sent {
-		sent = relay.tryDispatchPass(pkt, idx, nw, wgRelaySoftQueueLimit, minAnyRTT, proto.PathTierStream)
-	}
-	if !sent && minAnyRTT > 0 {
-		sent = relay.tryDispatchPass(pkt, idx, nw, wgRelaySoftQueueLimit, 0, proto.PathTierStream)
-	}
-	if !sent {
-		sent = relay.tryDispatchPass(pkt, idx, nw, 0, 0, proto.PathTierStream)
-	}
-	if !sent {
-		relay.rrIndex = (idx + 1) % nw
-		relay.rrCount = 0
-	}
-	relay.mu.Unlock()
-
-	if !sent {
-		proto.PutPacketBuf(pkt)
-	}
-}
-
-func (relay *deviceWGRelay) readLoop() {
-	if runtime.GOOS == "linux" && relay.isIPv4 {
-		relay.readBatchLoop()
+	if r.clientAddr != ([4]byte{}) && ([4]byte(ipPacket[12:16]) != r.clientAddr) {
 		return
 	}
-	buf := make([]byte, 2048)
-	for {
-		n, err := relay.conn.Read(buf)
+	_ = r.tun.WritePacket(ipPacket)
+}
+
+func readTUNLoop(ctx context.Context, tun tunDevice) {
+	if tun == nil {
+		return
+	}
+	buf := make([]byte, proto.DefaultPacketBufSize)
+	for ctx.Err() == nil {
+		n, err := tun.ReadPacket(buf)
 		if err != nil {
 			return
 		}
-		relay.dispatchPacket(buf[:n])
+		if n < 20 || buf[0]>>4 != 4 {
+			continue
+		}
+		var dstIP [4]byte
+		copy(dstIP[:], buf[16:20])
+		cakeRelays.Lock()
+		relay := cakeRelays.byIP[dstIP]
+		cakeRelays.Unlock()
+		if relay != nil {
+			relay.dispatchL3Downlink(buf[:n])
+		}
 	}
 }
 
-func (relay *deviceWGRelay) readBatchLoop() {
-	batchConn := ipv4.NewPacketConn(relay.conn)
-	messages := make([]ipv4.Message, wgRelayReadBatchSize)
-	for i := range messages {
-		messages[i].Buffers = [][]byte{make([]byte, 2048)}
+func parsePeerIPv4(cidr string) ([4]byte, bool) {
+	prefix, err := netip.ParsePrefix(cidr)
+	if err != nil || !prefix.Addr().Is4() {
+		return [4]byte{}, false
 	}
-	for {
-		n, err := batchConn.ReadBatch(messages, 0)
-		for i := 0; i < n; i++ {
-			msg := &messages[i]
-			if msg.N > 0 {
-				relay.dispatchPacket(msg.Buffers[0][:msg.N])
+	return prefix.Addr().As4(), true
+}
+
+func (r *cakeRelay) snapshotCandidatesLocked() ([]*cakeAttachment, []proto.WorkerMetrics) {
+	atts := make([]*cakeAttachment, 0, len(r.order))
+	metrics := make([]proto.WorkerMetrics, 0, len(r.order))
+	for _, att := range r.order {
+		if att.isRetired() {
+			continue
+		}
+		atts = append(atts, att)
+		metrics = append(metrics, att.metricsSnapshot())
+	}
+	return atts, metrics
+}
+
+func (r *cakeRelay) dispatchL3Downlink(ipPacket []byte) {
+	if r == nil || r.closedFlag.Load() || len(ipPacket) < 20 {
+		return
+	}
+	flowID := proto.ComputeFlowID(ipPacket)
+	nowNs := time.Now().UnixNano()
+
+	r.mu.Lock()
+	if r.closed || len(r.order) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	atts, metrics := r.snapshotCandidatesLocked()
+	r.mu.Unlock()
+
+	primaryIdx, backupIdx := proto.SelectPinnedWorker(flowID, metrics, r.flowPins, nowNs)
+	if primaryIdx < 0 {
+		return
+	}
+	atts[primaryIdx].offerFrame(proto.FrameL3IP, flowID, ipPacket)
+	if backupIdx >= 0 && proto.IsSmallCriticalPacket(ipPacket) {
+		atts[backupIdx].offerFrame(proto.FrameL3IP, flowID, ipPacket)
+	}
+}
+
+func (r *cakeRelay) pickL4Attachment(preferredSlot uint16, flowID uint32) *cakeAttachment {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || len(r.order) == 0 {
+		return nil
+	}
+	if att := r.bySlot[preferredSlot]; att != nil && !att.isRetired() {
+		return att
+	}
+	atts, metrics := r.snapshotCandidatesLocked()
+	idx, _ := proto.SelectPinnedWorker(flowID, metrics, r.flowPins, time.Now().UnixNano())
+	if idx < 0 {
+		return nil
+	}
+	return atts[idx]
+}
+
+func (r *cakeRelay) dispatchL4SeqData(preferredSlot uint16, streamID, seq uint32, data []byte) {
+	if att := r.pickL4Attachment(preferredSlot, streamID); att != nil {
+		att.offerSeqFrame(proto.FrameL4Data, streamID, seq, data)
+	}
+}
+
+func (r *cakeRelay) dispatchL4Control(preferredSlot uint16, streamID uint32, frameType uint8, payload []byte) {
+	if att := r.pickL4Attachment(preferredSlot, streamID); att != nil {
+		att.offerFrame(frameType, streamID, payload)
+	}
+}
+
+func revokeMissingPeers(allowed map[[proto.X25519KeyLen]byte]struct{}) {
+	cakeRelays.Lock()
+	var drop []*cakeRelay
+	for _, r := range cakeRelays.bySession {
+		if _, ok := allowed[r.clientPub]; !ok {
+			drop = append(drop, r)
+		}
+	}
+	cakeRelays.Unlock()
+
+	for _, r := range drop {
+		r.mu.Lock()
+		for _, att := range r.order {
+			att.retired.Store(true)
+			if att.conn != nil {
+				_ = att.conn.SetDeadline(time.Now())
 			}
-			msg.N = 0
 		}
-		if err != nil {
-			return
-		}
+		r.mu.Unlock()
 	}
 }

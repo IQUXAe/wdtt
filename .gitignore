@@ -36,6 +36,8 @@ app/src/main/jniLibs/
 # ===== Server binary =====
 app/src/main/assets/server
 server
+/cake-server
+/cake-client
 /wdtt-server
 /wg-turn-client
 

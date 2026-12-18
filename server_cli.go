@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
 func runServerSubcommand(cmd string, args []string, out io.Writer) error {
@@ -37,11 +37,11 @@ func appendPeerAndFormatLink(
 	if err != nil {
 		return PeerConfig{}, "", err
 	}
-	cPriv, cPub, err := generateKeyPair()
+	cPriv, cPub, err := proto.GenerateX25519KeyPair()
 	if err != nil {
 		return PeerConfig{}, "", err
 	}
-	sPub, err := publicKeyFromPrivate(cfg.ServerPrivateKey)
+	sPub, err := proto.PublicKeyFromPrivate(cfg.ServerPrivateKey)
 	if err != nil {
 		return PeerConfig{}, "", err
 	}
@@ -76,14 +76,11 @@ func runInitCommand(args []string, out io.Writer) error {
 	fs.SetOutput(io.Discard)
 	configPath := fs.String("config", defaultConfigPath, "путь к config.json")
 	listen := fs.String("listen", defaultListenAddr, "UDP адрес прослушивания")
-	wgPort := fs.Int("wg-port", defaultInternalWGPort, "внутренний порт WireGuard")
-	wgMTU := fs.Int("wg-mtu", defaultWGMTU, "MTU интерфейса WireGuard")
-	wgBackend := fs.String("wg-backend", defaultWGBackend, "WireGuard backend: auto|kernel|userspace")
 	manageInput := fs.Bool("manage-input", false, "управлять входным firewall UDP")
 	host := fs.String("host", "", "публичный IP или домен для ссылки")
 	peerName := fs.String("peer", "default", "имя первого пира")
 	dns := fs.String("dns", proto.DefaultDNS, "DNS для ссылки клиента")
-	mtu := fs.Int("mtu", defaultWGMTU, "MTU для ссылки клиента")
+	mtu := fs.Int("mtu", defaultMTU, "MTU интерфейса и ссылки клиента")
 	force := fs.Bool("force", false, "перезаписать существующий config.json")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -99,7 +96,7 @@ func runInitCommand(args []string, out io.Writer) error {
 	}
 	defer unlock()
 
-	cfg, sPub, initialLink, err := buildInitialConfig(*listen, *wgPort, *wgMTU, *wgBackend, *manageInput, *host, *peerName, *dns, *mtu)
+	cfg, sPub, initialLink, err := buildInitialConfig(*listen, *manageInput, *host, *peerName, *dns, *mtu)
 	if err != nil {
 		return err
 	}
@@ -115,13 +112,11 @@ func runInitCommand(args []string, out io.Writer) error {
 
 func buildInitialConfig(
 	listen string,
-	wgPort, wgMTU int,
-	wgBackend string,
 	manageInput bool,
 	host, peerName, dns string,
 	mtu int,
 ) (*ServerConfig, string, string, error) {
-	sPriv, sPub, err := generateKeyPair()
+	sPriv, sPub, err := proto.GenerateX25519KeyPair()
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -131,9 +126,7 @@ func buildInitialConfig(
 	}
 	cfg := &ServerConfig{
 		Listen:           listen,
-		WGPort:           wgPort,
-		WGMTU:            wgMTU,
-		WGBackend:        wgBackend,
+		MTU:              mtu,
 		ManageInput:      manageInput,
 		ServerPrivateKey: sPriv,
 		ObfsKey:          obfsKey,
@@ -154,12 +147,11 @@ func runAddPeerCommand(args []string, out io.Writer) error {
 	host := fs.String("host", "", "публичный IP или домен сервера")
 	port := fs.Int("port", 0, "публичный порт для ссылки (по умолчанию из listen)")
 	dns := fs.String("dns", proto.DefaultDNS, "DNS для ссылки")
-	mtu := fs.Int("mtu", defaultWGMTU, "MTU для ссылки")
+	mtu := fs.Int("mtu", defaultMTU, "MTU для ссылки")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cleanName := strings.TrimSpace(*name)
-	cleanHost := strings.TrimSpace(*host)
+	cleanName, cleanHost := strings.TrimSpace(*name), strings.TrimSpace(*host)
 	if cleanName == "" || cleanHost == "" {
 		return fmt.Errorf("нужно указать -name и -host")
 	}
@@ -193,8 +185,7 @@ func runDelPeerCommand(args []string, out io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cleanName := strings.TrimSpace(*name)
-	cleanKey := strings.TrimSpace(*pubKey)
+	cleanName, cleanKey := strings.TrimSpace(*name), strings.TrimSpace(*pubKey)
 	if cleanName == "" && cleanKey == "" {
 		return fmt.Errorf("нужно указать -name или -pubkey")
 	}

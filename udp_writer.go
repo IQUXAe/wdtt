@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
-// SPDX-FileCopyrightText: 2026 The WDTT Plus contributors
+// SPDX-FileCopyrightText: 2026 The Cake contributors
 // SPDX-License-Identifier: MIT
 
 package main
@@ -11,8 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"cake-net/proto"
 	"golang.org/x/net/ipv4"
-	"wdtt.local/proto"
 )
 
 type udpBatchWriter interface {
@@ -75,6 +75,7 @@ func (s *opportunisticUDPWriteStats) observeQueueDepth(depth int) {
 
 type opportunisticUDPWriter struct {
 	direct       udpPacketWriter
+	udpConn      *net.UDPConn
 	batch        udpBatchWriter
 	maxBatchSize int
 
@@ -84,9 +85,12 @@ type opportunisticUDPWriter struct {
 	doneCh    chan struct{}
 	closeOnce sync.Once
 
-	items    []udpWriteItem
-	messages []ipv4.Message
-	buffers  [][]byte
+	items       []udpWriteItem
+	messages    []ipv4.Message
+	buffers     [][]byte
+	gsoBuf      []byte
+	gsoOOB      []byte
+	gsoDisabled atomic.Bool
 
 	stats opportunisticUDPWriteStats
 }
@@ -103,8 +107,10 @@ func newOpportunisticUDPWriter(
 	if queueSize < maxBatchSize {
 		queueSize = maxBatchSize
 	}
+	uc, _ := direct.(*net.UDPConn)
 	writer := &opportunisticUDPWriter{
 		direct:       direct,
+		udpConn:      uc,
 		batch:        batch,
 		maxBatchSize: maxBatchSize,
 		queue:        make(chan udpWriteItem, queueSize),
@@ -113,6 +119,8 @@ func newOpportunisticUDPWriter(
 		items:        make([]udpWriteItem, maxBatchSize),
 		messages:     make([]ipv4.Message, maxBatchSize),
 		buffers:      make([][]byte, maxBatchSize),
+		gsoBuf:       make([]byte, proto.MaxUDPGSOBytes),
+		gsoOOB:       make([]byte, proto.UDPGROOOBSize),
 	}
 	go writer.run()
 	return writer
@@ -312,6 +320,25 @@ func (w *opportunisticUDPWriter) writeBatch(
 	items []udpWriteItem,
 	messages []ipv4.Message,
 ) {
+	if w.udpConn != nil && !w.gsoDisabled.Load() {
+		err := proto.SendBatchWithGSO(w.udpConn, messages, w.gsoBuf, w.gsoOOB, &w.gsoDisabled, func(rem []ipv4.Message) error {
+			calls, sent, partial, bErr := proto.WriteIPv4Batch(w.batch, rem)
+			w.stats.batchCalls.Add(uint64(calls))
+			w.stats.batchMessages.Add(uint64(sent))
+			w.stats.partialBatchWrites.Add(uint64(partial))
+			if bErr != nil || sent < len(rem) {
+				w.stats.writeErrors.Add(uint64(len(rem) - sent))
+			}
+			return bErr
+		})
+		if err == nil {
+			w.stats.batchCalls.Add(1)
+			w.stats.batchMessages.Add(uint64(len(items)))
+			return
+		}
+		w.stats.writeErrors.Add(uint64(len(items)))
+		return
+	}
 	calls, sent, partial, err := proto.WriteIPv4Batch(w.batch, messages)
 	w.stats.batchCalls.Add(uint64(calls))
 	w.stats.batchMessages.Add(uint64(sent))

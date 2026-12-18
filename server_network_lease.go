@@ -17,7 +17,7 @@ import (
 
 const serverNetworkStateName = ".network-state.json"
 
-var serverNetworkConfigDir = "/etc/wdtt"
+var serverNetworkConfigDir = "/etc/cake"
 var serverNetworkInputPorts [2]int
 var networkInterfaceName = regexp.MustCompile(`^[A-Za-z0-9_.:@+-]{1,15}$`)
 
@@ -44,8 +44,8 @@ func ensureServerInterfaceAvailable() error {
 		return err
 	}
 	for _, iface := range interfaces {
-		if iface.Name == wgIfaceName {
-			return errors.New("интерфейс wdtt0 уже существует; неизвестный интерфейс не удаляется")
+		if iface.Name == cakeIfaceName {
+			return errors.New("интерфейс cake0 уже существует; неизвестный интерфейс не удаляется")
 		}
 	}
 	return nil
@@ -80,7 +80,7 @@ func validateLeaseDir(config string) error {
 		return os.ErrNotExist
 	}
 	if err != nil || realPath != abs {
-		return errors.New("небезопасный каталог сетевого журнала WDTT")
+		return errors.New("небезопасный каталог сетевого журнала Cake")
 	}
 	directory, err := os.Stat(abs)
 	if err != nil {
@@ -88,30 +88,30 @@ func validateLeaseDir(config string) error {
 	}
 	owner, ok := directory.Sys().(*syscall.Stat_t)
 	if !ok || !directory.IsDir() || directory.Mode().Perm()&0022 != 0 || int(owner.Uid) != os.Geteuid() {
-		return errors.New("небезопасные права каталога сетевого журнала WDTT")
+		return errors.New("небезопасные права каталога сетевого журнала Cake")
 	}
 	return nil
 }
 
 func validateLeaseFields(state *serverNetworkLease) error {
 	if state.Format != 1 || (state.Backend != "iptables" && state.Backend != "nft") || !networkInterfaceName.MatchString(state.External) ||
-		state.Interface <= 0 || !regexp.MustCompile(`^wdtt-plus:[0-9a-f]{32}$`).MatchString(state.Alias) ||
+		state.Interface <= 0 || !regexp.MustCompile(`^cake-net:[0-9a-f]{32}$`).MatchString(state.Alias) ||
 		!regexp.MustCompile(`^[0-9]+:[0-9]+:[0-9a-f-]+$`).MatchString(state.Process) ||
 		(state.ForwardBefore != "0" && state.ForwardBefore != "1") || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(state.Foreign) {
-		return errors.New("неподдерживаемый журнал сетевого состояния WDTT")
+		return errors.New("неподдерживаемый журнал сетевого состояния Cake")
 	}
 	for key, value := range state.ConfBefore {
 		parts := strings.Split(key, "/")
 		if len(parts) != 2 || !networkInterfaceName.MatchString(parts[0]) ||
 			(parts[1] != "forwarding" && key != "all/accept_redirects") || (value != "0" && value != "1") {
-			return errors.New("неподдерживаемый сетевой параметр в журнале WDTT")
+			return errors.New("неподдерживаемый сетевой параметр в журнале Cake")
 		}
 	}
 	if state.ForwardBefore == "0" && (state.ConfBefore["all/forwarding"] != "0" || state.ConfBefore["default/forwarding"] == "" || state.ConfBefore["all/accept_redirects"] == "") {
 		return errors.New("неполное исходное состояние IPv4 forwarding")
 	}
 	if state.InputPorts != [2]int{} && (state.InputPorts[0] < 1 || state.InputPorts[0] > 65535 || state.InputPorts[1] < 1 || state.InputPorts[1] > 65535 || state.InputPorts[0] == state.InputPorts[1]) {
-		return errors.New("неподдерживаемые порты в журнале WDTT")
+		return errors.New("неподдерживаемые порты в журнале Cake")
 	}
 	return nil
 }
@@ -133,7 +133,7 @@ func readServerNetworkLease(config string) (*serverNetworkLease, error) {
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || stat.Nlink != 1 || int(stat.Uid) != os.Geteuid() || info.Size() > 16384 {
-		return nil, errors.New("небезопасный журнал сетевого состояния WDTT")
+		return nil, errors.New("небезопасный журнал сетевого состояния Cake")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -146,7 +146,7 @@ func readServerNetworkLease(config string) (*serverNetworkLease, error) {
 		return nil, err
 	}
 	if decoder.Decode(new(any)) != io.EOF {
-		return nil, errors.New("лишние данные в сетевом журнале WDTT")
+		return nil, errors.New("лишние данные в сетевом журнале Cake")
 	}
 	if err := validateLeaseFields(&state); err != nil {
 		return nil, err
@@ -159,14 +159,14 @@ func (system serverNetwork) updateSameProcessLease(config string, previous *serv
 		return errors.New("найден незавершённый сетевой журнал; сначала выполните безопасное восстановление")
 	}
 	if previous.External != external || previous.Backend != backend {
-		return errors.New("сеть изменилась во время запуска WDTT")
+		return errors.New("сеть изменилась во время запуска Cake")
 	}
 	interfaces, err := system.interfaces()
 	if err != nil {
 		return err
 	}
 	for _, iface := range interfaces {
-		if iface.name == wgIfaceName {
+		if iface.name == cakeIfaceName {
 			previous.Interface = iface.index
 		}
 	}
@@ -177,7 +177,7 @@ func (system serverNetwork) updateSameProcessLease(config string, previous *serv
 	if err := writeSyncedFileAtomically(networkLeasePath(config), data, 0600); err != nil {
 		return err
 	}
-	_, err = system.run("", "ip", "link", "set", "dev", wgIfaceName, "alias", previous.Alias)
+	_, err = system.run("", "ip", "link", "set", "dev", cakeIfaceName, "alias", previous.Alias)
 	return err
 }
 
@@ -201,7 +201,7 @@ func (system serverNetwork) captureForwardingBaseline(state *serverNetworkLease,
 		state.ConfBefore[name+"/forwarding"] = strings.TrimSpace(string(data))
 	}
 	for _, iface := range interfaces {
-		if iface.name == wgIfaceName {
+		if iface.name == cakeIfaceName {
 			continue
 		}
 		data, err := system.readFile("/proc/sys/net/ipv4/conf/" + iface.name + "/forwarding")
@@ -258,7 +258,7 @@ func (system serverNetwork) captureExistingRulesState(state *serverNetworkLease,
 		}
 		family, chain := networkNFTLocation(i)
 		for _, object := range objects {
-			if r := object.Rule; r != nil && r.Family == family && r.Chain == chain && r.Table == "wdtt" && (r.Comment == "" || r.Comment == serverFirewallComment) && sameNetworkExpression(r.Expr, expression) {
+			if r := object.Rule; r != nil && r.Family == family && r.Chain == chain && r.Table == "cake" && (r.Comment == "" || r.Comment == serverFirewallComment) && sameNetworkExpression(r.Expr, expression) {
 				state.Existing[i] = true
 			}
 		}
@@ -268,14 +268,14 @@ func (system serverNetwork) captureExistingRulesState(state *serverNetworkLease,
 
 func markPreexistingNFTContainers(state *serverNetworkLease, objects []serverNFTObject) {
 	for _, object := range objects {
-		if t := object.Table; t != nil && t.Name == "wdtt" {
+		if t := object.Table; t != nil && t.Name == "cake" {
 			if t.Family == "ip" {
 				state.CreatedNFT[0] = false
 			} else if t.Family == "inet" {
 				state.CreatedNFT[1] = false
 			}
 		}
-		if c := object.Chain; c != nil && c.Table == "wdtt" {
+		if c := object.Chain; c != nil && c.Table == "cake" {
 			switch {
 			case c.Family == "ip" && c.Name == "postrouting":
 				state.CreatedNFT[2] = false
@@ -305,12 +305,12 @@ func (system serverNetwork) checkpointNetwork(config, external, backend string) 
 		return err
 	}
 	for _, iface := range interfaces {
-		if iface.name == wgIfaceName {
+		if iface.name == cakeIfaceName {
 			state.Interface = iface.index
 		}
 	}
 	if state.Interface == 0 {
-		return errors.New("интерфейс WDTT не найден перед настройкой сети")
+		return errors.New("интерфейс Cake не найден перед настройкой сети")
 	}
 	if err := system.captureForwardingBaseline(&state, interfaces); err != nil {
 		return err
@@ -325,7 +325,7 @@ func (system serverNetwork) checkpointNetwork(config, external, backend string) 
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return err
 	}
-	state.Alias = "wdtt-plus:" + hex.EncodeToString(nonce[:])
+	state.Alias = "cake-net:" + hex.EncodeToString(nonce[:])
 	data, err := json.Marshal(state)
 	if err != nil {
 		return err
@@ -333,6 +333,6 @@ func (system serverNetwork) checkpointNetwork(config, external, backend string) 
 	if err := writeSyncedFileAtomically(networkLeasePath(config), data, 0600); err != nil {
 		return err
 	}
-	_, err = system.run("", "ip", "link", "set", "dev", wgIfaceName, "alias", state.Alias)
+	_, err = system.run("", "ip", "link", "set", "dev", cakeIfaceName, "alias", state.Alias)
 	return err
 }

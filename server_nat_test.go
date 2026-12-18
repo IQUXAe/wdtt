@@ -19,14 +19,14 @@ func TestServerDefaultInterface(t *testing.T) {
 		{"via gateway", "default via 192.0.2.1 dev eth0 proto static", "eth0", []serverNetworkInterface{eth}, false},
 		{"direct", "default dev eth0 scope link", "eth0", []serverNetworkInterface{eth}, false},
 		{"minimal direct", "default dev eth0", "eth0", []serverNetworkInterface{eth}, false},
-		{"LXC without route", "", "eth0", []serverNetworkInterface{{name: "lo", up: true, loopback: true}, eth, {name: "wdtt0", up: true, hasIPv4: true}}, false},
+		{"LXC without route", "", "eth0", []serverNetworkInterface{{name: "lo", up: true, loopback: true}, eth, {name: "cake0", up: true, hasIPv4: true}}, false},
 		{"actual name containing at", "default dev wan@home", "wan@home", []serverNetworkInterface{{name: "wan@home", up: true, hasIPv4: true}}, false},
 		{"tunnel default", "default dev wg-exit scope link", "wg-exit", []serverNetworkInterface{{name: "wg-exit", up: true, hasIPv4: true}, eth}, false},
 		{"missing route device", "default dev absent", "", []serverNetworkInterface{eth}, false},
 		{"not ready", "", "", []serverNetworkInterface{{name: "eth0"}}, false},
 		{"ambiguous fallback", "", "", []serverNetworkInterface{eth, {name: "eth1", up: true, hasIPv4: true}}, false},
 		{"blocked route", "blackhole default", "", []serverNetworkInterface{eth}, false},
-		{"own interface", "default dev wdtt0", "", []serverNetworkInterface{{name: "wdtt0", up: true, hasIPv4: true}}, false},
+		{"own interface", "default dev cake0", "", []serverNetworkInterface{{name: "cake0", up: true, hasIPv4: true}}, false},
 		{"command failure", "RTNETLINK answers: Network is unreachable", "", []serverNetworkInterface{eth}, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -107,27 +107,27 @@ func TestServerForwardingRequiresConfirmedValueAndAllowsReadOnlyEnabledSysctl(t 
 }
 
 func TestServerFirewallOwnershipIsExact(t *testing.T) {
-	owned := "-A POSTROUTING -s 10.66.66.0/24 -o eth0@if12 -m comment --comment \"WDTT_MANAGED\" -j MASQUERADE"
+	owned := "-A POSTROUTING -s 10.66.66.0/24 -o eth0@if12 -m comment --comment \"CAKE_MANAGED\" -j MASQUERADE"
 	for _, test := range []struct {
 		line  string
 		owned bool
 	}{
 		{owned, true},
-		{strings.Replace(owned, "WDTT_MANAGED", "FOREIGN", 1), false},
+		{strings.Replace(owned, "CAKE_MANAGED", "FOREIGN", 1), false},
 		{strings.Replace(owned, "10.66.66.0/24", "10.66.67.0/24", 1), false},
 		{strings.Replace(owned, " -j", " -p tcp -j", 1), false},
 		{strings.Replace(owned, "MASQUERADE", "ACCEPT", 1), false},
 		{strings.Replace(owned, " -o", " ! -o", 1), false},
 	} {
-		_, got := iptablesChainState(test.line, "POSTROUTING", "wdtt0")
+		_, got := iptablesChainState(test.line, "POSTROUTING", "cake0")
 		if (len(got) == 1) != test.owned {
 			t.Fatal(test.line)
 		}
 	}
-	if managedNFTExpression([]map[string]any{nftSourceMatch(), nftInterfaceMatch("oifname", "eth0@if12"), {"masquerade": nil}}, "postrouting", "wdtt0") != true {
+	if managedNFTExpression([]map[string]any{nftSourceMatch(), nftInterfaceMatch("oifname", "eth0@if12"), {"masquerade": nil}}, "postrouting", "cake0") != true {
 		t.Fatal("legacy native NFT rule not recognized")
 	}
-	if managedNFTExpression([]map[string]any{nftSourceMatch(), nftInterfaceMatch("oifname", "eth0"), {"counter": nil}, {"masquerade": nil}}, "postrouting", "wdtt0") {
+	if managedNFTExpression([]map[string]any{nftSourceMatch(), nftInterfaceMatch("oifname", "eth0"), {"counter": nil}, {"masquerade": nil}}, "postrouting", "cake0") {
 		t.Fatal("extended foreign rule adopted")
 	}
 }
@@ -135,7 +135,7 @@ func TestServerFirewallOwnershipIsExact(t *testing.T) {
 func TestServerNFTRejectsUnreadableStateAndFailedWrites(t *testing.T) {
 	for _, output := range []string{"permission denied", `{}`, `{"nftables":null}`} {
 		system := serverNetwork{run: func(string, string, ...string) (string, error) { return output, nil }}
-		if err := system.setupNFT("eth0", "wdtt0"); err == nil {
+		if err := system.setupNFT("eth0", "cake0"); err == nil {
 			t.Fatal("invalid nft state accepted", output)
 		}
 	}
@@ -147,11 +147,11 @@ func TestServerNFTRejectsUnreadableStateAndFailedWrites(t *testing.T) {
 		}
 		return `{"nftables":[]}`, nil
 	}}
-	if err := system.setupNFT("eth0", "wdtt0"); err == nil || !mutated {
+	if err := system.setupNFT("eth0", "cake0"); err == nil || !mutated {
 		t.Fatal("NFT failure was reported as success", err)
 	}
 	system.run = func(input, name string, args ...string) (string, error) { return `{"nftables":[]}`, nil }
-	if err := system.setupNFT("eth0", "wdtt0"); err == nil {
+	if err := system.setupNFT("eth0", "cake0"); err == nil {
 		t.Fatal("NFT success without installed rules was accepted")
 	}
 }

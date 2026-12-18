@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
 func TestOpportunisticUDPListenerRoundTripAndFilter(t *testing.T) {
@@ -182,24 +182,26 @@ func TestOpportunisticUDPListenerSupportsObfsControlAndDataRoundTrip(t *testing.
 		}
 		buf := make([]byte, 2048)
 		plain := make([]byte, 2048)
-		cfg := proto.NewObfsConfig()
-		state := proto.NewObfsState()
+		cfg := proto.NewControlConfig()
+		var keys proto.SessionKeys
+		keys.Cipher = proto.CipherChaCha20Poly1305
+		srvWC, _ := proto.NewWorkerCipher(keys, 1, false)
 
 		n, _, readErr := conn.ReadFrom(buf)
 		if readErr != nil {
 			serverDone <- readErr
 			return
 		}
-		m, openErr := proto.OpenControl(key, buf[:n], plain)
+		ctrlPlain, openErr := proto.OpenControl(key, buf[:n], plain)
 		if openErr != nil {
 			serverDone <- openErr
 			return
 		}
-		if !bytes.Equal(plain[:m], []byte("wrapped-ctrl-ping")) {
+		if !bytes.Equal(ctrlPlain, []byte("wrapped-ctrl-ping")) {
 			serverDone <- errors.New("unexpected control request")
 			return
 		}
-		replyCtrl, _ := proto.SealControl(nil, key, []byte("wrapped-ctrl-pong"), cfg, state)
+		replyCtrl, _ := proto.SealControl(nil, key, []byte("wrapped-ctrl-pong"), cfg)
 		if _, writeErr := conn.WriteTo(replyCtrl, addr); writeErr != nil {
 			serverDone <- writeErr
 			return
@@ -210,12 +212,12 @@ func TestOpportunisticUDPListenerSupportsObfsControlAndDataRoundTrip(t *testing.
 			serverDone <- readErr
 			return
 		}
-		m, openErr = proto.UnmaskData(key, buf[:n], plain)
+		dataPlain, _, openErr := proto.OpenDataPacket(srvWC, buf[:n], plain)
 		if openErr != nil {
 			serverDone <- openErr
 			return
 		}
-		maskedPong, _ := proto.MaskData(nil, key, append([]byte("pong:"), plain[:m]...), cfg, state)
+		maskedPong, _ := proto.SealDataInto(nil, 0, srvWC, append([]byte("pong:"), dataPlain...))
 		if _, writeErr := conn.WriteTo(maskedPong, addr); writeErr != nil {
 			serverDone <- writeErr
 			return
@@ -229,10 +231,12 @@ func TestOpportunisticUDPListenerSupportsObfsControlAndDataRoundTrip(t *testing.
 	}
 	defer clientUDP.Close()
 	_ = clientUDP.SetDeadline(time.Now().Add(3 * time.Second))
-	cfg := proto.NewObfsConfig()
-	state := proto.NewObfsState()
+	cfg := proto.NewControlConfig()
+	var keys proto.SessionKeys
+	keys.Cipher = proto.CipherChaCha20Poly1305
+	cliWC, _ := proto.NewWorkerCipher(keys, 1, true)
 
-	reqCtrl, _ := proto.SealControl(nil, key, []byte("wrapped-ctrl-ping"), cfg, state)
+	reqCtrl, _ := proto.SealControl(nil, key, []byte("wrapped-ctrl-ping"), cfg)
 	if _, err = clientUDP.WriteTo(reqCtrl, listener.Addr()); err != nil {
 		t.Fatalf("client ctrl WriteTo: %v", err)
 	}
@@ -242,14 +246,14 @@ func TestOpportunisticUDPListenerSupportsObfsControlAndDataRoundTrip(t *testing.
 	if err != nil {
 		t.Fatalf("client ctrl ReadFrom: %v", err)
 	}
-	m, err := proto.OpenControl(key, buf[:n], plain)
-	if err != nil || !bytes.Equal(plain[:m], []byte("wrapped-ctrl-pong")) {
-		t.Fatalf("ctrl reply = %q, err=%v", plain[:m], err)
+	ctrlReply, err := proto.OpenControl(key, buf[:n], plain)
+	if err != nil || !bytes.Equal(ctrlReply, []byte("wrapped-ctrl-pong")) {
+		t.Fatalf("ctrl reply = %q, err=%v", ctrlReply, err)
 	}
 
-	wgDummy := make([]byte, 48)
-	wgDummy[0] = 4
-	reqData, _ := proto.MaskData(nil, key, wgDummy, cfg, state)
+	dummy := make([]byte, 48)
+	dummy[0] = 4
+	reqData, _ := proto.SealDataInto(nil, 0, cliWC, dummy)
 	if _, err = clientUDP.WriteTo(reqData, listener.Addr()); err != nil {
 		t.Fatalf("client data WriteTo: %v", err)
 	}
@@ -257,9 +261,9 @@ func TestOpportunisticUDPListenerSupportsObfsControlAndDataRoundTrip(t *testing.
 	if err != nil {
 		t.Fatalf("client data ReadFrom: %v", err)
 	}
-	m, err = proto.UnmaskData(key, buf[:n], plain)
-	if err != nil || !bytes.Equal(plain[:m], append([]byte("pong:"), wgDummy...)) {
-		t.Fatalf("data reply mismatch: err=%v, len=%d", err, m)
+	gotData, _, err := proto.OpenDataPacket(cliWC, buf[:n], plain)
+	if err != nil || !bytes.Equal(gotData, append([]byte("pong:"), dummy...)) {
+		t.Fatalf("data reply mismatch: err=%v, len=%d", err, len(gotData))
 	}
 
 	select {

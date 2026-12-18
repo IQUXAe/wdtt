@@ -17,7 +17,7 @@ import (
 	"unicode"
 )
 
-const serverFirewallComment = "WDTT_MANAGED"
+const serverFirewallComment = "CAKE_MANAGED"
 
 type serverNetworkInterface struct {
 	name                  string
@@ -93,7 +93,7 @@ func (system serverNetwork) defaultInterface() (string, error) {
 	}
 	usable := make(map[string]bool)
 	for _, iface := range interfaces {
-		if iface.up && !iface.loopback && iface.name != wgIfaceName {
+		if iface.up && !iface.loopback && iface.name != cakeIfaceName {
 			usable[iface.name] = true
 		}
 	}
@@ -155,7 +155,7 @@ func (system serverNetwork) enableForwarding() error {
 	return nil
 }
 
-func serverNATSubnet() string { return netip.MustParsePrefix(wgServerCIDR).Masked().String() }
+func serverNATSubnet() string { return netip.MustParsePrefix(cakeServerCIDR).Masked().String() }
 
 func (system serverNetwork) setup(wgIface string) (string, error) {
 	extIface, err := system.defaultInterface()
@@ -303,7 +303,7 @@ func (system serverNetwork) setupIPTables(extIface, wgIface string) error {
 		all, managed := iptablesChainState(output, plan.chain, wgIface)
 		if !firewallRulesCurrent(all, managed, plan.desired) {
 			// Delete by exact specification, never by shifting rule numbers. Only
-			// our subnet/tag/target or our exact wdtt0 permits are recognized.
+			// our subnet/tag/target or our exact cake0 permits are recognized.
 			var commands [][]string
 			for _, rule := range managed {
 				commands = append(commands, append([]string{"-D", plan.chain}, rule...))

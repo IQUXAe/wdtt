@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
-// SPDX-FileCopyrightText: 2026 The WDTT Plus contributors
+// SPDX-FileCopyrightText: 2026 The Cake contributors
 // SPDX-License-Identifier: MIT
 
 package main
@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sync"
 
+	"cake-net/proto"
 	"github.com/pion/transport/v4/deadline"
 	"github.com/pion/transport/v4/packetio"
 	"golang.org/x/net/ipv4"
@@ -44,6 +45,7 @@ type opportunisticUDPListener struct {
 	packetConn *net.UDPConn
 	batchRead  udpBatchReader
 	writer     *opportunisticUDPWriter
+	groEnabled bool
 
 	readBatchSize int
 	acceptFilter  func([]byte) bool
@@ -110,11 +112,13 @@ func listenOpportunisticUDP(
 	}
 
 	batchReader, batchWriter := listenerBatchIO(network, addr, packetConn)
+	groEnabled := batchReader != nil && proto.EnableUDPGRO(packetConn)
 	writer := newOpportunisticUDPWriter(packetConn, batchWriter, config.WriteBatchSize, config.WriteQueueSize)
 	listener := &opportunisticUDPListener{
 		packetConn:    packetConn,
 		batchRead:     batchReader,
 		writer:        writer,
+		groEnabled:    groEnabled,
 		readBatchSize: config.ReadBatchSize,
 		acceptFilter:  config.AcceptFilter,
 		acceptCh:      make(chan *opportunisticUDPConn, config.Backlog),
@@ -246,18 +250,32 @@ func (l *opportunisticUDPListener) readLoop() {
 }
 
 func (l *opportunisticUDPListener) readBatchLoop() error {
+	bufLen := opportunisticUDPReceiveMTU
+	if l.groEnabled {
+		bufLen = proto.UDPGROReceiveBufSize
+	}
 	messages := make([]ipv4.Message, l.readBatchSize)
 	for i := range messages {
-		messages[i].Buffers = [][]byte{make([]byte, opportunisticUDPReceiveMTU)}
+		messages[i].Buffers = [][]byte{make([]byte, bufLen)}
+		if l.groEnabled {
+			messages[i].OOB = make([]byte, proto.UDPGROOOBSize)
+		}
 	}
 	for {
 		n, err := l.batchRead.ReadBatch(messages, 0)
 		for i := 0; i < n; i++ {
 			message := &messages[i]
 			if message.N > 0 && message.Addr != nil {
-				l.dispatchMessage(message.Addr, message.Buffers[0][:message.N])
+				var oob []byte
+				if message.NN > 0 && message.NN <= len(message.OOB) {
+					oob = message.OOB[:message.NN]
+				}
+				proto.DispatchUDPGROPayload(message.Buffers[0][:message.N], oob, func(seg []byte) {
+					l.dispatchMessage(message.Addr, seg)
+				})
 			}
 			message.N = 0
+			message.NN = 0
 		}
 		if err != nil {
 			return err

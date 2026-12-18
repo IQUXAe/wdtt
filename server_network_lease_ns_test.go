@@ -14,7 +14,7 @@ func TestNetworkLeaseNamespace(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux network namespace")
 	}
-	if os.Getenv("WDTT_LEASE_NAMESPACE_CHILD") != "1" {
+	if os.Getenv("Cake_LEASE_NAMESPACE_CHILD") != "1" {
 		for _, tool := range []string{"unshare", "ip", "iptables", "nft"} {
 			if !commandExists(tool) {
 				t.Skip("isolated test requires " + tool)
@@ -33,7 +33,7 @@ func TestNetworkLeaseNamespace(t *testing.T) {
 			t.Fatal(err)
 		}
 		cmd := exec.Command("unshare", "--user", "--map-root-user", "--net", binary, "-test.run=^TestNetworkLeaseNamespace$", "-test.v")
-		cmd.Env = append(os.Environ(), "WDTT_LEASE_NAMESPACE_CHILD=1")
+		cmd.Env = append(os.Environ(), "Cake_LEASE_NAMESPACE_CHILD=1")
 		cmd.ExtraFiles = []*os.File{original}
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("isolated lease acceptance: %v\n%s", err, out)
@@ -56,9 +56,9 @@ func TestNetworkLeaseNamespace(t *testing.T) {
 				backend = "nft"
 			}
 			natTestCommand(t, "nft", "flush", "ruleset") // Only this verified disposable network namespace.
-			natTestCommand(t, "ip", "link", "add", "wdtt0", "type", "dummy")
-			natTestCommand(t, "ip", "link", "set", "wdtt0", "up")
-			natTestCommand(t, "ip", "addr", "add", "10.66.66.1/24", "dev", "wdtt0")
+			natTestCommand(t, "ip", "link", "add", "cake0", "type", "dummy")
+			natTestCommand(t, "ip", "link", "set", "cake0", "up")
+			natTestCommand(t, "ip", "addr", "add", "10.66.66.1/24", "dev", "cake0")
 			system := localServerNetwork()
 			system.exists = func(name string) bool {
 				if backend == "nft" {
@@ -88,7 +88,7 @@ func TestNetworkLeaseNamespace(t *testing.T) {
 			if err := system.checkpointNetwork(config, "eth0", backend); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := system.setup("wdtt0"); err != nil {
+			if _, err := system.setup("cake0"); err != nil {
 				t.Fatal(err)
 			}
 			if err := system.setupServerInput(backend, serverNetworkInputPorts); err != nil {
@@ -113,7 +113,7 @@ func TestNetworkLeaseNamespace(t *testing.T) {
 					found := false
 					family, chain := networkNFTLocation(i)
 					for _, o := range objects {
-						if r := o.Rule; r != nil && r.Family == family && r.Table == "wdtt" && r.Chain == chain && sameNetworkExpression(r.Expr, expr) {
+						if r := o.Rule; r != nil && r.Family == family && r.Table == "cake" && r.Chain == chain && sameNetworkExpression(r.Expr, expr) {
 							found = true
 						}
 					}
@@ -123,8 +123,8 @@ func TestNetworkLeaseNamespace(t *testing.T) {
 				}
 			}
 			if scenario == "nft-with-foreign-set" {
-				natTestCommand(t, "nft", "add", "set", "inet", "wdtt", "operator", "{ type ipv4_addr; }")
-				natTestCommand(t, "nft", "add", "element", "inet", "wdtt", "operator", "{ 192.0.2.50 }")
+				natTestCommand(t, "nft", "add", "set", "inet", "cake", "operator", "{ type ipv4_addr; }")
+				natTestCommand(t, "nft", "add", "element", "inet", "cake", "operator", "{ 192.0.2.50 }")
 			}
 			if err := system.cleanupNetworkLease(config, state, true); err != nil {
 				t.Fatal(err)
@@ -141,7 +141,7 @@ func TestNetworkLeaseNamespace(t *testing.T) {
 			expectedForward := "0"
 			if scenario == "nft-with-foreign-set" {
 				expectedForward = "1"
-				set := natTestCommand(t, "nft", "list", "set", "inet", "wdtt", "operator")
+				set := natTestCommand(t, "nft", "list", "set", "inet", "cake", "operator")
 				if !strings.Contains(set, "192.0.2.50") {
 					t.Fatal("foreign set lost", set)
 				}
@@ -163,7 +163,7 @@ func TestNetworkLeaseInstallsAndCleansUpMSSWithoutManageInput(t *testing.T) {
 	if err := f.system.checkpointNetwork(f.config, "eth0", "iptables"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.system.setupIPTables("eth0", "wdtt0"); err != nil {
+	if err := f.system.setupIPTables("eth0", "cake0"); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.system.setupServerMSS("iptables"); err != nil {

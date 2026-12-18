@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
-// SPDX-FileCopyrightText: 2026 The WDTT Plus contributors
+// SPDX-FileCopyrightText: 2026 The Cake contributors
 // SPDX-License-Identifier: MIT
 
 package main
