@@ -17,37 +17,40 @@ import (
 	"sync/atomic"
 	"time"
 
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
 const startupConfigPrefix = "START_CONFIG|"
 
-var clientVersion = "23"
-var sourceRevision = "development"
+var clientVersion = proto.CakeVersion
+var sourceRevision = "cake"
 
 func printRuntimeInfo() bool {
 	if len(os.Args) != 2 || os.Args[1] != "-runtime-info" {
 		return false
 	}
-	fmt.Printf("WDTT_RUNTIME_V1|%s|%s|startup=1|proxy=1\n", clientVersion, sourceRevision)
+	fmt.Printf("CAKE_RUNTIME|%s|%s|startup=1|proxy=1|tun_ipc=1\n", clientVersion, sourceRevision)
 	return true
 }
 
-func outputWireGuardConfig(finalConf string, writeFile bool) {
-	fmt.Println()
-	fmt.Println("╔══════════════ WireGuard Конфиг ══════════════╗")
-	for _, line := range strings.Split(finalConf, "\n") {
-		fmt.Printf("║ %-44s ║\n", line)
-	}
-	fmt.Println("╚══════════════════════════════════════════════╝")
-	if !writeFile {
+func emitCakeReadyConfig(profile proto.ClientProfile) {
+	payload, err := json.Marshal(struct {
+		Address string `json:"address"`
+		DNS     string `json:"dns"`
+		MTU     int    `json:"mtu"`
+		Host    string `json:"host"`
+		Port    int    `json:"port"`
+	}{
+		Address: profile.Address,
+		DNS:     profile.DNS,
+		MTU:     profile.MTU,
+		Host:    profile.Host,
+		Port:    profile.Port,
+	})
+	if err != nil {
 		return
 	}
-	if err := os.WriteFile("wg-turn.conf", []byte(finalConf+"\n"), 0600); err != nil {
-		log.Printf("[КОНФИГ] Ошибка сохранения: %v", err)
-	} else {
-		log.Println("[КОНФИГ] Сохранён в wg-turn.conf")
-	}
+	fmt.Printf("CAKE_CONF|%s\n", string(payload))
 }
 
 type nativeStartupSecrets struct {

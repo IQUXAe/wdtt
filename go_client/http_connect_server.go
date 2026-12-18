@@ -49,7 +49,7 @@ func (server *httpConnectServer) serveClient(ctx context.Context, client net.Con
 		_, _ = io.WriteString(
 			client,
 			"HTTP/1.1 407 Proxy Authentication Required\r\n"+
-				"Proxy-Authenticate: Basic realm=\"WDTT Plus\"\r\n"+
+				"Proxy-Authenticate: Basic realm=\"Cake\"\r\n"+
 				"Connection: close\r\nContent-Length: 0\r\n\r\n",
 		)
 		return fmt.Errorf("неверный логин или пароль HTTP-прокси")

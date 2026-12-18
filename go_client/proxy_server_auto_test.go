@@ -47,13 +47,13 @@ func TestAutoProxyServesAuthenticatedHTTPFromAllowedLAN(t *testing.T) {
 			access,
 			systemSocksDialer{},
 			true,
-			"wdtt",
+			"cake",
 			"secret",
 			true,
 		)
 	}()
 	target := echo.Addr().String()
-	auth := base64.StdEncoding.EncodeToString([]byte("wdtt:secret"))
+	auth := base64.StdEncoding.EncodeToString([]byte("cake:secret"))
 	if _, err = fmt.Fprintf(
 		client,
 		"CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n",

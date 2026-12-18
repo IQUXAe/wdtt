@@ -168,7 +168,7 @@ func validateProxyModeAndAuth(mode string, authEnabled bool, username, password 
 	return nil
 }
 
-// runUnifiedProxyServer owns every local listener for one WDTT userspace tunnel.
+// runUnifiedProxyServer owns every local listener for one Cake userspace tunnel.
 // The semaphore is intentionally shared by all addresses and protocols so the
 // Auto + Both combination cannot multiply the client limit.
 func runUnifiedProxyServer(

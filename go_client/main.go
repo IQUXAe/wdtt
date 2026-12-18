@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
 func main() {
@@ -32,7 +32,6 @@ func main() {
 	lifecycle := newTransportLifecycle()
 	startupConfigCh := make(chan nativeStartupConfigResult, 1)
 	lifecycle.startStdinControlLoop(cancel, startupConfigCh)
-	go monitorParentProcess(ctx, cancel)
 
 	opts := parseClientCLIOptions()
 	setupGlobalResolver()
@@ -122,6 +121,19 @@ func mustValidateRuntimeOptions(opts clientCLIOptions) string {
 	return normalizedTurnSNI
 }
 
+func openOptionalLocalUDPSocket(ctx context.Context, listenAddr string) (packetTUNIO, error) {
+	c, err := net.ListenPacket("udp", listenAddr)
+	if err != nil {
+		return nil, err
+	}
+	if uc, ok := c.(*net.UDPConn); ok {
+		_ = uc.SetReadBuffer(socketBufSize)
+		_ = uc.SetWriteBuffer(socketBufSize)
+	}
+	context.AfterFunc(ctx, func() { _ = c.Close() })
+	return &relayPacketTUNAdapter{conn: c}, nil
+}
+
 func runClientWorkers(
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -136,14 +148,17 @@ func runClientWorkers(
 	peerEndpoint peerEndpoint,
 	peer *net.UDPAddr,
 ) {
-	tp := buildTurnParams(lifecycle, opts, normalizedTurnSNI, masqueManager, obfsKey, peerEndpoint, peer)
-	localConn := bindLocalRelaySocket(ctx, opts.listen)
-	defer localConn.Close()
-	_, localPort, _ := net.SplitHostPort(localConn.LocalAddr().String())
-	if localPort == "" {
-		localPort = "9000"
+	tp := buildTurnParams(lifecycle, opts, normalizedTurnSNI, masqueManager, obfsKey, profile, peerEndpoint, peer)
+	var tunIO packetTUNIO
+	if opts.clientMode == "vpn" && opts.tunIPC == "" {
+		var tunLabel string
+		tunIO, tunLabel = openClientPacketTUN(ctx, opts, profile)
+		if tunIO == nil {
+			return
+		}
+		defer tunIO.Close()
+		log.Printf("[TUN] Интерфейс активен: %s", tunLabel)
 	}
-	wgConf := proto.BuildWireGuardConfig(profile, localPort)
 	logClientSummary(opts, profile, cleanPeerAddr, peer)
 
 	stats := NewStats()
@@ -151,10 +166,11 @@ func runClientWorkers(
 	go func() { <-ctx.Done(); close(shutdownCh) }()
 	go stats.RunLoop(shutdownCh)
 
-	disp := newClientDispatcher(ctx, lifecycle, localConn, stats, opts.experiment, opts.clientMode)
+	disp := newClientDispatcher(ctx, lifecycle, tunIO, stats, profile, opts.clientMode)
 	defer disp.Shutdown()
+	go monitorParentProcess(ctx, cancel, disp, tunIO)
 
-	onTunnelReady, tunnelDone := startTunnelReadyHandler(ctx, cancel, opts, secrets, wgConf)
+	onTunnelReady, tunnelDone := startTunnelReadyHandler(ctx, cancel, opts, secrets, profile, disp)
 	launchWorkerGroups(ctx, cancel, lifecycle, opts, tp, peer, disp, stats, onTunnelReady)
 	<-tunnelDone
 	log.Println("[КЛИЕНТ] Все воркеры завершены")
@@ -175,10 +191,9 @@ func logClientSummary(opts clientCLIOptions, profile proto.ClientProfile, cleanP
 	numGroups := opts.numWorkers / workersPerGroup
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
 	log.Printf("[КЛИЕНТ] Воркеров: %d (групп: %d, по %d)", opts.numWorkers, numGroups, workersPerGroup)
-	log.Print("[КЛИЕНТ] ВК Teams: гостевой доступ; хеши и личный аккаунт не используются")
-	log.Printf("[КЛИЕНТ] Слушаю: %s | Пир: %s -> %s", opts.listen, cleanPeerAddr, peer.IP)
-	log.Printf("[КЛИЕНТ] WG: %s | DNS=%s | MTU=%d", profile.Address, profile.DNS, profile.MTU)
-	log.Printf("[КЛИЕНТ] WRAP: ON (static obfs key + RTP obfs)")
+	log.Print("[КЛИЕНТ] ВК Teams: гостевой доступ; личный аккаунт не используется")
+	log.Printf("[КЛИЕНТ] Сервер: %s -> %s | Режим: %s", cleanPeerAddr, peer.IP, opts.clientMode)
+	log.Printf("[КЛИЕНТ] Протокол: Cake %s (1-pass AEAD, %s + Hybrid L3/L4) | Адрес=%s | DNS=%s | MTU=%d", proto.CakeVersion, proto.CipherName(proto.NegotiateCipher(proto.PreferredCipherCaps(), proto.PreferredCipherCaps())), profile.Address, profile.DNS, profile.MTU)
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
 }
 
@@ -188,6 +203,7 @@ func buildTurnParams(
 	turnSNI string,
 	masque *warpMasqueManager,
 	obfsKey []byte,
+	profile proto.ClientProfile,
 	peerEndpoint peerEndpoint,
 	initialPeer *net.UDPAddr,
 ) *TurnParams {
@@ -198,6 +214,7 @@ func buildTurnParams(
 		TLSFrontSNI: turnSNI,
 		Masque:      masque,
 		WrapKey:     obfsKey,
+		Profile:     profile,
 		NoUDP:       opts.turnStreamFirst,
 		Auto:        lifecycle.controller.Load(),
 		RefreshPeer: newPeerAddressRefresher(peerEndpoint, initialPeer),
@@ -219,11 +236,12 @@ func buildTurnParams(
 func newClientDispatcher(
 	ctx context.Context,
 	lifecycle *transportLifecycle,
-	localConn net.PacketConn,
+	tunIO packetTUNIO,
 	stats *Stats,
-	experiment, clientMode string,
+	profile proto.ClientProfile,
+	clientMode string,
 ) *Dispatcher {
-	disp := NewDispatcher(ctx, localConn, stats, experiment)
+	disp := NewDispatcher(ctx, tunIO, stats, profile.DNS, profile.Address, profile.MTU)
 	disp.setUnansweredUserTrafficHealthEnabled(clientMode == "vpn")
 	lifecycle.mu.Lock()
 	lifecycle.activeDispatcher.Store(disp)
@@ -239,7 +257,8 @@ func startTunnelReadyHandler(
 	cancel context.CancelFunc,
 	opts clientCLIOptions,
 	secrets nativeStartupSecrets,
-	wgConf string,
+	profile proto.ClientProfile,
+	disp *Dispatcher,
 ) (func(), <-chan struct{}) {
 	tunnelReadyCh := make(chan struct{})
 	var tunnelReadyOnce sync.Once
@@ -252,10 +271,13 @@ func startTunnelReadyHandler(
 		select {
 		case <-tunnelReadyCh:
 			if opts.clientMode != "vpn" {
-				runLocalProxyMode(ctx, cancel, opts, wgConf, secrets)
+				runLocalProxyMode(ctx, cancel, opts, disp.streams, secrets)
 				return
 			}
-			outputWireGuardConfig(wgConf, !opts.startupConfigStdin)
+			if opts.tunIPC != "" {
+				startClientTUNIPC(ctx, cancel, opts.tunIPC, disp, profile)
+			}
+			emitCakeReadyConfig(profile)
 		case <-ctx.Done():
 		}
 	}()
@@ -314,4 +336,27 @@ func launchWorkerGroups(
 		}(g+1, isFirst, readyHook, ids, waitForPrimary, signalPrimary)
 	}
 	wg.Wait()
+}
+
+func monitorParentProcess(ctx context.Context, cancel context.CancelFunc, disp *Dispatcher, tunIO packetTUNIO) {
+	ppid := os.Getppid()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if os.Getppid() != ppid {
+				cancel()
+				if disp != nil {
+					disp.Shutdown()
+				}
+				if tunIO != nil {
+					_ = tunIO.Close()
+				}
+				os.Exit(0)
+			}
+		}
+	}
 }

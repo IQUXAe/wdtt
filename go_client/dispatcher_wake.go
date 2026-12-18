@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
 func (d *Dispatcher) needsUserTrafficTimestamp() bool {

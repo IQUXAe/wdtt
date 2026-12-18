@@ -3,7 +3,7 @@ package main
 // The Cloudflare WARP MASQUE interoperability in this package is adapted from
 // Diniboy1123/usque (MIT, commit 6aa03fc97d12848dce34eedbd187fb1077b5d1ea).
 // It is intentionally isolated behind the explicit Android «Авто»/«TCP/TLS» +
-// «MASQUE» opt-in. The ordinary WDTT transport never constructs this manager.
+// «MASQUE» opt-in. The ordinary Cake transport never constructs this manager.
 
 import (
 	"context"
@@ -115,7 +115,7 @@ func (manager *warpMasqueManager) ensureConfigLocked() (*warpMasqueConfig, error
 	logMasque("регистрация начата: этап 1/4 — создаём отдельное устройство WARP в Cloudflare")
 	enrollCtx, cancel := context.WithTimeout(manager.ctx, 40*time.Second)
 	defer cancel()
-	cfg, err = enrollWarpMasque(enrollCtx, "WDTT Plus")
+	cfg, err = enrollWarpMasque(enrollCtx, "Cake")
 	if err != nil {
 		manager.configErr = err
 		manager.retryAfter = time.Now().Add(30 * time.Second)

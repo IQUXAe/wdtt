@@ -8,8 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"cake-net/proto"
 	"github.com/pion/turn/v5"
-	"wdtt.local/proto"
 )
 
 func runTURNBindingLoop(ctx context.Context, wg *sync.WaitGroup, tc *turn.Client) {
@@ -61,10 +61,10 @@ func runSessionWakeMonitor(
 		workerWakeProbeTimeout, workerWakeProbeRetryInterval,
 		func(_ uint64) {
 			if slot.KeepaliveReplySeen.Load() {
-				log.Printf("[ВОРКЕР #%d] [HEALTH] канал не ответил на проверки после пробуждения, переподключаем только этот воркер", sessionID)
+				log.Printf("[ВОРКЕР #%d] [HEALTH] канал не ответил после пробуждения, переподключаем только этот воркер", sessionID)
 			} else {
 				wakeReauthentication.Store(true)
-				log.Printf("[ВОРКЕР #%d] [WAKE_RECHECK] Ответ keepalive не подтверждён; переподключаем канал с новым приветствием", sessionID)
+				log.Printf("[ВОРКЕР #%d] [WAKE_RECHECK] Ответ keepalive не подтверждён; переподключаем канал", sessionID)
 			}
 			cancel()
 		},
@@ -100,12 +100,12 @@ func runSessionHealthMonitor(
 			}
 			lastRx := time.Unix(0, lastServerRxAt.Load())
 			if slot.KeepaliveReplySeen.Load() && now.Sub(lastRx) > keepalivePongTimeout {
-				log.Printf("[ВОРКЕР #%d] [HEALTH] сервер не отвечает на keepalive %.0f сек, перезапуск воркера", sessionID, now.Sub(lastRx).Seconds())
+				log.Printf("[ВОРКЕР #%d] [HEALTH] сервер не отвечает %.0f сек, перезапуск воркера", sessionID, now.Sub(lastRx).Seconds())
 				cancel()
 				return
 			}
 			if stalledFor, stalled := d.claimStalledUserTraffic(now, unansweredUserTrafficTimeout); stalled {
-				log.Printf("[ВОРКЕР #%d] [HEALTH] отправлен пользовательский трафик, но ответа сервера нет %.0f сек, перезапуск воркера", sessionID, stalledFor.Seconds())
+				log.Printf("[ВОРКЕР #%d] [HEALTH] отправлен трафик, но ответа сервера нет %.0f сек, перезапуск воркера", sessionID, stalledFor.Seconds())
 				cancel()
 				return
 			}
@@ -113,76 +113,20 @@ func runSessionHealthMonitor(
 	}
 }
 
-type queuedSendItem struct {
-	pkt         []byte
-	measured    proto.TimedDatagram
-	hasMeasured bool
-}
-
-func drainSessionSendBatch(
-	measuredPackets <-chan proto.TimedDatagram,
-	sendCh <-chan []byte,
-	batch []queuedSendItem,
-	start int,
-) int {
+func drainSessionSendBatch(sendCh <-chan outboundFrame, batch []outboundFrame, start int) int {
 	for start < len(batch) {
 		select {
-		case queued := <-measuredPackets:
-			batch[start] = queuedSendItem{pkt: queued.Data, measured: queued, hasMeasured: true}
-			start++
-		case p, ok := <-sendCh:
+		case f, ok := <-sendCh:
 			if !ok {
 				return start
 			}
-			batch[start] = queuedSendItem{pkt: p}
+			batch[start] = f
 			start++
 		default:
 			return start
 		}
 	}
 	return start
-}
-
-func writeSessionSendBatch(
-	d *Dispatcher,
-	slot *WorkerSlot,
-	batch []queuedSendItem,
-	writeData func([]byte) error,
-	batcher batchWriteController,
-) error {
-	useBatch := batcher != nil && len(batch) >= 2
-	if useBatch {
-		batcher.StartWriteBatch()
-	}
-	var writeErr error
-	for i := range batch {
-		item := batch[i]
-		if item.hasMeasured && slot.queue != nil {
-			slot.queue.NoteDequeue(item.measured)
-		}
-		userTraffic := writeErr == nil && d.isUserPacket(item.pkt)
-		var writeStarted time.Time
-		if slot.queue != nil {
-			writeStarted = time.Now()
-		}
-		if writeErr == nil {
-			writeErr = writeData(item.pkt)
-		}
-		if slot.queue != nil {
-			slot.queue.NoteWrite(writeStarted, len(item.pkt), writeErr)
-		}
-		proto.PutPacketBuf(item.pkt)
-		batch[i] = queuedSendItem{}
-		if writeErr == nil && userTraffic && d.needsUserTrafficTimestamp() {
-			d.noteUserTrafficSent(time.Now())
-		}
-	}
-	if useBatch {
-		if flushErr := batcher.FlushWriteBatch(); flushErr != nil && writeErr == nil {
-			writeErr = flushErr
-		}
-	}
-	return writeErr
 }
 
 func runSessionSendLoop(
@@ -192,100 +136,137 @@ func runSessionSendLoop(
 	d *Dispatcher,
 	slot *WorkerSlot,
 	sessionID int,
-	measuredPackets <-chan proto.TimedDatagram,
-	writeData func([]byte) error,
-	batcher batchWriteController,
+	writer *sessionWriter,
 ) {
 	defer wg.Done()
 	defer cancel()
-	batch := make([]queuedSendItem, turnUDPWriteBatchSize)
+	batch := make([]outboundFrame, turnUDPWriteBatchSize)
 	for {
-		var first queuedSendItem
+		var first outboundFrame
 		select {
 		case <-ctx.Done():
 			return
-		case queued := <-measuredPackets:
-			first = queuedSendItem{pkt: queued.Data, measured: queued, hasMeasured: true}
-		case p, ok := <-slot.SendCh:
+		case f, ok := <-slot.SendCh:
 			if !ok {
 				return
 			}
-			first = queuedSendItem{pkt: p}
+			first = f
 		}
 		batch[0] = first
-		count := 1
-		if batcher != nil {
-			count = drainSessionSendBatch(measuredPackets, slot.SendCh, batch, 1)
+		count := drainSessionSendBatch(slot.SendCh, batch, 1)
+
+		hasUser := false
+		for i := 0; i < count; i++ {
+			if batch[i].frameType == proto.FrameL3IP && isUserTrafficIPPacket(batch[i].payload) {
+				hasUser = true
+				break
+			}
 		}
-		if writeErr := writeSessionSendBatch(d, slot, batch[:count], writeData, batcher); writeErr != nil {
+		writeErr := writer.writeBatch(batch[:count])
+		for i := 0; i < count; i++ {
+			if batch[i].poolBuf != nil {
+				proto.PutPacketBuf(batch[i].poolBuf)
+			}
+			batch[i] = outboundFrame{}
+		}
+		if writeErr != nil {
 			log.Printf("[ВОРКЕР #%d] Ошибка Writer: %v", sessionID, writeErr)
 			return
+		}
+		if hasUser && d.needsUserTrafficTimestamp() {
+			d.noteUserTrafficSent(time.Now())
 		}
 	}
 }
 
-func noteKeepalivePong(d *Dispatcher, slot *WorkerSlot, lastKeepaliveSentAt *atomic.Int64, reportedWakeGeneration *uint64) {
-	recordKeepaliveRTT(lastKeepaliveSentAt, slot)
+func notePongRTT(
+	d *Dispatcher,
+	slot *WorkerSlot,
+	txNs int64,
+	srvLoss uint16,
+	reportedWakeGen *atomic.Uint64,
+) {
+	slot.ServerLossPm.Store(uint32(srvLoss))
+	if rtt := time.Now().UnixNano() - txNs; rtt > 0 && rtt < int64(30*time.Second) {
+		slot.LastRTTNs.Store(proto.SmoothRTTNs(slot.LastRTTNs.Load(), rtt))
+	}
 	generation := d.wakeGeneration.Load()
 	if generation > 0 {
 		d.acknowledgeWorkerWake(slot, generation)
 	}
 	firstPong := slot.KeepaliveReplySeen.CompareAndSwap(false, true)
-	if firstPong || generation > *reportedWakeGeneration {
-		*reportedWakeGeneration = generation
+	prevGen := reportedWakeGen.Load()
+	if firstPong || (generation > prevGen && reportedWakeGen.CompareAndSwap(prevGen, generation)) {
 		log.Printf("[HEALTH] сервер ответил на keepalive")
 	}
+}
+
+func handleSessionFrame(
+	ctx context.Context,
+	d *Dispatcher,
+	slot *WorkerSlot,
+	frameType uint8,
+	flowID uint32,
+	payload []byte,
+	reportedWakeGen *atomic.Uint64,
+) error {
+	switch frameType {
+	case proto.FrameL3IP:
+		if d.noteUserTrafficResponse() {
+			log.Printf("[HEALTH] пользовательский трафик снова получает ответы")
+		}
+		if !d.hasTUN() {
+			return nil
+		}
+		out := proto.GetPacketBuf(len(payload))
+		copy(out, payload)
+		select {
+		case d.ReturnCh <- out:
+		case <-ctx.Done():
+			proto.PutPacketBuf(out)
+			return ctx.Err()
+		}
+	case proto.FrameL4Data, proto.FrameL4Window, proto.FrameL4Close, proto.FrameL4UDP:
+		if d.streams != nil {
+			d.streams.handleFrame(frameType, flowID, payload)
+		}
+	case proto.FramePong:
+		if txNs, srvLoss, ok := proto.DecodePingPong(payload); ok {
+			notePongRTT(d, slot, txNs, srvLoss, reportedWakeGen)
+		}
+	}
+	return nil
 }
 
 func handleSessionRecvPacket(
 	ctx context.Context,
 	d *Dispatcher,
 	slot *WorkerSlot,
-	wrapKey, raw []byte,
-	lastServerRxAt, lastKeepaliveSentAt *atomic.Int64,
-	reportedWakeGeneration *uint64,
+	wc *proto.WorkerCipher,
+	raw []byte,
+	plainBuf []byte,
+	lastServerRxAt *atomic.Int64,
+	reportedWakeGen *atomic.Uint64,
 ) bool {
-	if !proto.IsRTPPacket(raw) {
+	if !proto.IsRTPPacket(raw) || proto.IsControlPacket(raw) {
 		return true
 	}
-	pkt := proto.GetPacketBuf(2048)
-	if proto.IsControlPacket(raw) {
-		m, openErr := proto.OpenControl(wrapKey, raw, pkt)
-		if openErr == nil {
-			lastServerRxAt.Store(time.Now().UnixNano())
-			if m == 1 && pkt[0] == proto.KeepaliveByte {
-				noteKeepalivePong(d, slot, lastKeepaliveSentAt, reportedWakeGeneration)
-			}
-		}
-		proto.PutPacketBuf(pkt)
-		return true
-	}
-	m, unmaskErr := proto.UnmaskData(wrapKey, raw, pkt)
-	if unmaskErr != nil || !proto.IsWireGuardPacket(pkt[:m]) {
-		proto.PutPacketBuf(pkt)
+	plain, gap, err := proto.OpenDataPacket(wc, raw, plainBuf)
+	if err != nil {
 		return true
 	}
 	lastServerRxAt.Store(time.Now().UnixNano())
+	slot.Loss.Observe(len(plain), gap)
 	if slot.queue != nil {
-		slot.queue.Received.Add(uint64(m))
+		slot.queue.Received.Add(uint64(len(plain)))
 	}
 	if generation := d.wakeGeneration.Load(); generation > 0 {
 		d.acknowledgeWorkerWake(slot, generation)
-		if generation > *reportedWakeGeneration {
-			*reportedWakeGeneration = generation
-			log.Printf("[HEALTH] сервер ответил пакетом WireGuard")
-		}
 	}
-	if d.isUserPacket(pkt[:m]) && d.noteUserTrafficResponse() {
-		log.Printf("[HEALTH] пользовательский трафик снова получает ответы")
-	}
-	select {
-	case d.ReturnCh <- pkt[:m]:
-		return true
-	case <-ctx.Done():
-		proto.PutPacketBuf(pkt)
-		return false
-	}
+	err = proto.ForEachFrame(plain, func(frameType uint8, flowID uint32, payload []byte) error {
+		return handleSessionFrame(ctx, d, slot, frameType, flowID, payload, reportedWakeGen)
+	})
+	return err == nil
 }
 
 func runSessionRecvLoop(
@@ -296,14 +277,24 @@ func runSessionRecvLoop(
 	slot *WorkerSlot,
 	sessionID int,
 	relay net.PacketConn,
-	wrapKey []byte,
+	wc *proto.WorkerCipher,
 	lastServerRxAt *atomic.Int64,
-	lastKeepaliveSentAt *atomic.Int64,
 ) {
 	defer wg.Done()
 	defer cancel()
-	var reportedWakeGeneration uint64
+	var reportedWakeGen atomic.Uint64
+	if fast, ok := relay.(fastTURNConn); ok {
+		fastPlain := make([]byte, proto.DefaultPacketBufSize)
+		fast.SetFastRXHandler(func(raw []byte) {
+			if !handleSessionRecvPacket(ctx, d, slot, wc, raw, fastPlain, lastServerRxAt, &reportedWakeGen) {
+				cancel()
+			}
+		})
+		defer fast.SetFastRXHandler(nil)
+	}
+
 	wireBuf := make([]byte, readBufSize+proto.MaxWireOverhead)
+	plainBuf := make([]byte, proto.DefaultPacketBufSize)
 	var lastDeadline time.Time
 	for {
 		if now := time.Now(); lastDeadline.IsZero() || now.Sub(lastDeadline) >= readDeadlineRefreshInterval {
@@ -322,7 +313,7 @@ func runSessionRecvLoop(
 			log.Printf("[ВОРКЕР #%d] Ошибка Reader: %v", sessionID, readErr)
 			return
 		}
-		if !handleSessionRecvPacket(ctx, d, slot, wrapKey, wireBuf[:n], lastServerRxAt, lastKeepaliveSentAt, &reportedWakeGeneration) {
+		if !handleSessionRecvPacket(ctx, d, slot, wc, wireBuf[:n], plainBuf, lastServerRxAt, &reportedWakeGen) {
 			return
 		}
 	}

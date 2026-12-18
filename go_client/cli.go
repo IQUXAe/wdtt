@@ -6,18 +6,18 @@ import (
 	"encoding/base64"
 	"flag"
 	"log"
-	"net"
 	"os"
 	"strings"
-	"time"
 
-	"golang.zx2c4.com/wireguard/conn"
+	"cake-net/proto"
 )
 
 type clientCLIOptions struct {
 	turnHost             string
 	turnPort             string
 	listen               string
+	tunName              string
+	tunIPC               string
 	link                 string
 	peerAddr             string
 	obfsKey              string
@@ -70,15 +70,17 @@ func parseClientCLIOptions() clientCLIOptions {
 	var opts clientCLIOptions
 	flag.StringVar(&opts.turnHost, "turn", "", "переопределить IP TURN")
 	flag.StringVar(&opts.turnPort, "port", "", "переопределить порт TURN")
-	flag.StringVar(&opts.listen, "listen", "127.0.0.1:9000", "локальный адрес")
-	flag.StringVar(&opts.link, "link", "", "ссылка подключения wdtt://...")
+	flag.StringVar(&opts.listen, "listen", "", "опциональный локальный UDP-сокет (для тестов)")
+	flag.StringVar(&opts.tunName, "tun", "cake-cli0", "имя TUN-интерфейса (Linux root)")
+	flag.StringVar(&opts.tunIPC, "tun-ipc", "", "путь Unix-сокета для приёма fd TUN (Android VpnService)")
+	flag.StringVar(&opts.link, "link", "", "ссылка подключения cake://...")
 	flag.StringVar(&opts.peerAddr, "peer", "", "адрес:порт сервера (переопределяет хост из ссылки)")
 	flag.StringVar(&opts.obfsKey, "obfs-key", "", "ключ обфускации RTP (32 байта base64/hex)")
-	flag.StringVar(&opts.serverPub, "server-pub", "", "публичный ключ WireGuard сервера")
-	flag.StringVar(&opts.clientPriv, "client-priv", "", "приватный ключ WireGuard клиента")
+	flag.StringVar(&opts.serverPub, "server-pub", "", "публичный X25519 ключ сервера")
+	flag.StringVar(&opts.clientPriv, "client-priv", "", "приватный X25519 ключ клиента")
 	flag.StringVar(&opts.clientAddr, "client-addr", "", "IPv4 адрес клиента в туннеле (например 10.66.66.2/32)")
-	flag.StringVar(&opts.dns, "dns", "", "DNS для WireGuard (динамическая настройка клиента)")
-	flag.IntVar(&opts.mtu, "mtu", 0, "MTU для WireGuard (динамическая настройка клиента)")
+	flag.StringVar(&opts.dns, "dns", "", "DNS для клиента")
+	flag.IntVar(&opts.mtu, "mtu", 0, "MTU туннеля")
 	flag.IntVar(&opts.numWorkers, "n", 18, "количество воркеров (кратно 9)")
 	flag.StringVar(&opts.experiment, "transport-experiment", experimentAuto, "transport compatibility: auto|standard")
 	flag.BoolVar(&opts.metrics, "transport-metrics", false, "обезличенные метрики очередей и порядка пакетов")
@@ -86,16 +88,16 @@ func parseClientCLIOptions() clientCLIOptions {
 	vkTeams := flag.Bool("vk-teams", true, "гостевой доступ ВК Teams без аккаунта и хешей")
 	flag.IntVar(&opts.connectionUDPBackoff, "connection-udp-backoff", 0, "пауза после недавнего отказа UDP, секунды")
 	flag.BoolVar(&opts.turnStreamFirst, "turn-stream-first", false, "использовать только TURN/TLS, TURN/TCP и MASQUE HTTP/2")
-	flag.StringVar(&opts.turnSNI, "turn-sni", "", "SNI белого списка для TURN/TLS (используется только внешним TLS-соединением)")
-	flag.BoolVar(&opts.rtMasque, "rt-masque", false, "резерв WARP CONNECT-IP по разрешённым протоколам HTTP/2 и HTTP/3")
-	flag.StringVar(&opts.rtMasqueConfig, "rt-masque-config", "", "путь к приватной конфигурации enrollment WARP MASQUE")
-	flag.BoolVar(&opts.rtMasqueAcceptTOS, "rt-masque-accept-tos", false, "пользователь подтвердил условия Cloudflare для первой регистрации WARP")
-	flag.StringVar(&opts.warpAPIRelay, "warp-api-relay", "", "локальный loopback-выход только для регистрации WARP API")
+	flag.StringVar(&opts.turnSNI, "turn-sni", "", "SNI белого списка для TURN/TLS")
+	flag.BoolVar(&opts.rtMasque, "rt-masque", false, "резерв WARP CONNECT-IP по HTTP/2 и HTTP/3")
+	flag.StringVar(&opts.rtMasqueConfig, "rt-masque-config", "", "путь к конфигурации enrollment WARP MASQUE")
+	flag.BoolVar(&opts.rtMasqueAcceptTOS, "rt-masque-accept-tos", false, "подтверждение условий Cloudflare WARP")
+	flag.StringVar(&opts.warpAPIRelay, "warp-api-relay", "", "локальный loopback-выход для регистрации WARP API")
 	flag.BoolVar(&opts.startupConfigStdin, "startup-config-stdin", false, "получить секретные параметры запуска из stdin")
 	flag.StringVar(&opts.clientMode, "mode", "vpn", "режим выхода: vpn, auto, socks5 или http")
 	flag.StringVar(&opts.proxyListen, "proxy-listen", "127.0.0.1:1080", "основной адрес автоматического прокси")
 	flag.StringVar(&opts.proxyExtraListen, "proxy-extra-listen", "", "дополнительный точный IPv4-адрес прокси")
-	flag.BoolVar(&opts.proxyAuth, "proxy-auth", false, "требовать логин и пароль автоматического прокси из stdin")
+	flag.BoolVar(&opts.proxyAuth, "proxy-auth", false, "требовать логин и пароль прокси из stdin")
 	flag.StringVar(&opts.socksListen, "socks-listen", "127.0.0.1:1080", "локальный адрес SOCKS5")
 	flag.BoolVar(&opts.socksUDP, "socks-udp", true, "разрешить SOCKS5 UDP ASSOCIATE")
 	flag.BoolVar(&opts.socksAuth, "socks-auth", false, "требовать логин и пароль SOCKS5 из stdin")
@@ -151,7 +153,7 @@ func initTeamsGuestStore(secrets nativeStartupSecrets, fromStdin bool) func() {
 	teamsStoreKey := secrets.TeamsKey
 	cleanup := func() {}
 	if teamsStorePath == "" && teamsStoreKey == "" && !fromStdin {
-		tempDir, tempErr := os.MkdirTemp("", "wdtt-teams-*")
+		tempDir, tempErr := os.MkdirTemp("", "cake-teams-*")
 		if tempErr != nil {
 			log.Fatal("[ВК Teams] Не удалось создать временное хранилище")
 		}
@@ -179,71 +181,37 @@ func initMasqueManager(ctx context.Context, opts clientCLIOptions, turnSNI strin
 		return nil
 	}
 	if err := configureWarpAPIRelay(opts.warpAPIRelay); err != nil {
-		log.Printf("[MASQUE] Локальный выход для регистрации WARP отклонён: %v; продолжаем прямые попытки", err)
+		log.Printf("[MASQUE] Локальный выход для регистрации WARP отклонён: %v", err)
 	}
 	masqueManager, err := newWarpMasqueManager(ctx, opts.rtMasqueConfig, turnSNI, opts.rtMasqueAcceptTOS)
 	if err != nil {
-		log.Printf("[MASQUE] Не удалось подготовить резерв: %v; подключение без MASQUE остаётся доступно", err)
+		log.Printf("[MASQUE] Не удалось подготовить резерв: %v; подключение без MASQUE доступно", err)
 		return nil
 	}
 	masqueManager.singleEnrollment = true
 	if opts.turnStreamFirst {
-		log.Print("[MASQUE] Включён резерв: только HTTP/2 (TCP/443); HTTP/3 запрещён режимом TCP/TLS")
+		log.Print("[MASQUE] Резерв: только HTTP/2 (TCP/443); HTTP/3 запрещён")
 	} else {
-		log.Print("[MASQUE] Включён резерв: доступны HTTP/2 (TCP/443) и HTTP/3 (QUIC/443)")
+		log.Print("[MASQUE] Резерв: доступны HTTP/2 (TCP/443) и HTTP/3 (QUIC/443)")
 	}
 	return masqueManager
-}
-
-func bindLocalRelaySocket(ctx context.Context, listenAddr string) net.PacketConn {
-	var localConn net.PacketConn
-	var err error
-	for i := 0; localConn == nil && i < 5; i++ {
-		localConn, err = net.ListenPacket("udp", listenAddr)
-		if err == nil {
-			break
-		}
-		log.Printf("[ОЖИДАНИЕ] Порт %s занят (возможно, старый процесс завершается). Жду... (%d/5)", listenAddr, i+1)
-		time.Sleep(1 * time.Second)
-	}
-	if err != nil {
-		log.Printf("[АВТО-ПОРТ] Порт %s всё ещё занят. Пробую случайный динамический порт...", listenAddr)
-		localConn, err = net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			log.Fatalf("[ФАТАЛ] Ошибка бинда динамического порта: %v", err)
-		}
-	}
-	if uc, ok := localConn.(*net.UDPConn); ok {
-		_ = uc.SetReadBuffer(socketBufSize)
-		_ = uc.SetWriteBuffer(socketBufSize)
-	}
-	context.AfterFunc(ctx, func() { _ = localConn.Close() })
-	return localConn
 }
 
 func runLocalProxyMode(
 	ctx context.Context,
 	cancel context.CancelFunc,
 	opts clientCLIOptions,
-	finalConf string,
+	dialer socks5Dialer,
 	secrets nativeStartupSecrets,
 ) {
-	wgDevice, tunnelNetwork, err := startSocksWireGuard(finalConf, conn.NewDefaultBind())
-	if err != nil {
-		log.Printf("PROXY_ERROR|Не удалось запустить userspace WireGuard: %v", err)
-		cancel()
-		return
-	}
-	defer wgDevice.Close()
-
 	primaryListen, authEnabled := selectProxyListenAndAuth(opts)
 	listenAddresses := []string{primaryListen}
 	if strings.TrimSpace(opts.proxyExtraListen) != "" {
 		listenAddresses = append(listenAddresses, opts.proxyExtraListen)
 	}
 	udpEnabled := opts.socksUDP || opts.clientMode == "auto"
-	err = runUnifiedProxyServer(
-		ctx, opts.clientMode, listenAddresses, netstackSocksDialer{network: tunnelNetwork},
+	err := runUnifiedProxyServer(
+		ctx, opts.clientMode, listenAddresses, dialer,
 		authEnabled, secrets.SocksUsername, secrets.SocksPassword, udpEnabled, opts.proxyAllowedCIDR,
 		func(addresses []string) {
 			log.Printf("PROXY_READY|%s|%s|udp=%t|auth=%t", opts.clientMode, strings.Join(addresses, ","), udpEnabled, authEnabled)
@@ -260,24 +228,46 @@ func runLocalProxyMode(
 	}
 }
 
-func monitorParentProcess(ctx context.Context, cancel context.CancelFunc) {
-	ppid := os.Getppid()
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if os.Getppid() != ppid {
-				cancel()
-				select {
-				case <-ctx.Done():
-				case <-time.After(1250 * time.Millisecond):
-				}
-				time.Sleep(1250 * time.Millisecond)
-				os.Exit(0)
-			}
-		}
+func openClientPacketTUN(ctx context.Context, opts clientCLIOptions, profile proto.ClientProfile) (packetTUNIO, string) {
+	if opts.clientMode != "vpn" {
+		return nil, "proxy"
 	}
+	if opts.listen != "" {
+		c, err := openOptionalLocalUDPSocket(ctx, opts.listen)
+		if err != nil {
+			log.Fatalf("[TUN] Ошибка сокета %s: %v", opts.listen, err)
+		}
+		return c, opts.listen
+	}
+	tun, name, err := openLinuxClientTUN(opts.tunName, profile.MTU)
+	if err != nil {
+		log.Fatalf("[TUN] Не удалось открыть TUN (%v). Запустите от root или укажите -mode auto", err)
+	}
+	return tun, name
+}
+
+func startClientTUNIPC(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	socketPath string,
+	disp *Dispatcher,
+	profile proto.ClientProfile,
+) {
+	ln, err := listenTUNIPC(ctx, socketPath)
+	if err != nil {
+		log.Printf("[TUN] Ошибка IPC %s: %v", socketPath, err)
+		cancel()
+		return
+	}
+	log.Printf("TUN_IPC_WAIT|%s", socketPath)
+	go func() {
+		err := acceptTUNFDLoop(ctx, ln, func(file *os.File) {
+			log.Printf("[TUN] Получен VpnService fd по IPC")
+			disp.attachRuntimeTUN(newFDPacketTUN(file), profile.Address, profile.DNS, profile.MTU)
+		})
+		if err != nil && ctx.Err() == nil {
+			log.Printf("[TUN] Ошибка IPC %s: %v", socketPath, err)
+			cancel()
+		}
+	}()
 }

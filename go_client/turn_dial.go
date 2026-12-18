@@ -102,7 +102,7 @@ func dialTURNTransportConn(
 	endpoint turnEndpoint,
 	frontSNI string,
 	splitTCPFirstWrite bool,
-) (net.PacketConn, batchWriteController, error) {
+) (net.PacketConn, fastTURNConn, error) {
 	turnAddr := endpoint.address()
 	switch endpoint.Transport {
 	case turnTransportUDP:
@@ -153,7 +153,7 @@ func openTURNAllocation(
 	frontSNI string,
 	splitTCPFirstWrite bool,
 ) (*turn.Client, net.PacketConn, error) {
-	turnConn, batcher, err := dialTURNTransportConn(ctx, endpoint, frontSNI, splitTCPFirstWrite)
+	turnConn, fastConn, err := dialTURNTransportConn(ctx, endpoint, frontSNI, splitTCPFirstWrite)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -163,8 +163,8 @@ func openTURNAllocation(
 	if err != nil {
 		return nil, nil, err
 	}
-	if batcher != nil {
-		relay = &batchControlPacketConn{PacketConn: relay, batcher: batcher}
+	if fastConn != nil {
+		relay = &batchControlPacketConn{PacketConn: relay, fast: fastConn}
 	}
 	return tc, relay, nil
 }

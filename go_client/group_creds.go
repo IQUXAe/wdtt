@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"cake-net/proto"
 )
 
 const (
@@ -238,6 +240,7 @@ type TurnParams struct {
 	TLSFrontSNI string
 	Masque      *warpMasqueManager
 	WrapKey     []byte
+	Profile     proto.ClientProfile
 	RefreshPeer func(context.Context) (*net.UDPAddr, error)
 }
 

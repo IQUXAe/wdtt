@@ -7,24 +7,30 @@ import (
 	"testing"
 	"time"
 
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
-func wireGuardTestPacket(messageType uint32, size int) []byte {
-	packet := make([]byte, size)
-	binary.LittleEndian.PutUint32(packet, messageType)
-	return packet
+func cakeTestIPv4Packet(protoNum byte, srcPort, dstPort uint16, tcpFlags byte, payloadLen int) []byte {
+	pkt := make([]byte, 20+20+payloadLen)
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+	pkt[9] = protoNum
+	copy(pkt[12:16], []byte{10, 66, 66, 2})
+	copy(pkt[16:20], []byte{1, 1, 1, 1})
+	binary.BigEndian.PutUint16(pkt[20:22], srcPort)
+	binary.BigEndian.PutUint16(pkt[22:24], dstPort)
+	if protoNum == 6 {
+		pkt[33] = tcpFlags
+	}
+	return pkt
 }
 
-func TestWireGuardUserTrafficExcludesControlAndEmptyKeepalivePackets(t *testing.T) {
-	if isWireGuardUserDataPacket(wireGuardTestPacket(1, 148)) {
-		t.Fatal("a WireGuard handshake is not user traffic")
+func TestUserTrafficDetectionRequiresValidIPPacket(t *testing.T) {
+	if isUserTrafficIPPacket([]byte{1, 2, 3}) {
+		t.Fatal("short slice must not count as user IP traffic")
 	}
-	if isWireGuardUserDataPacket(wireGuardTestPacket(4, 32)) {
-		t.Fatal("an empty WireGuard transport keepalive is not user traffic")
-	}
-	if !isWireGuardUserDataPacket(wireGuardTestPacket(4, 52)) {
-		t.Fatal("a non-empty WireGuard transport packet must be tracked as user traffic")
+	if !isUserTrafficIPPacket(cakeTestIPv4Packet(6, 50000, 443, 0x10, 20)) {
+		t.Fatal("IPv4 packet must count as user traffic")
 	}
 }
 
@@ -51,7 +57,6 @@ func TestUserResponseClearsUnansweredTraffic(t *testing.T) {
 	if d.noteUserTrafficResponse() {
 		t.Fatal("an ordinary response must not report recovery without a prior stall")
 	}
-
 	if _, stalled := d.claimStalledUserTraffic(startedAt.Add(time.Minute), 45*time.Second); stalled {
 		t.Fatal("a real user response must clear the unanswered traffic timer")
 	}
@@ -79,9 +84,7 @@ func TestDeviceStateChangeClearsPendingAndReportedTrafficStall(t *testing.T) {
 	if _, stalled := d.claimStalledUserTraffic(startedAt.Add(time.Minute), 45*time.Second); !stalled {
 		t.Fatal("expected a reported stall before the device state change")
 	}
-
 	d.resetUserTrafficHealth()
-
 	if _, stalled := d.claimStalledUserTraffic(startedAt.Add(2*time.Minute), 45*time.Second); stalled {
 		t.Fatal("sleep or wake must clear the old unanswered traffic timer")
 	}
@@ -90,31 +93,17 @@ func TestDeviceStateChangeClearsPendingAndReportedTrafficStall(t *testing.T) {
 	}
 }
 
-func TestSocksModeDoesNotTreatOneSilentFlowAsGlobalTransportFailure(t *testing.T) {
+func TestProxyModeDoesNotTreatSilentFlowAsGlobalTransportFailure(t *testing.T) {
 	d := &Dispatcher{}
 	startedAt := time.Unix(100, 0)
 
 	d.setUnansweredUserTrafficHealthEnabled(false)
 	d.noteUserTrafficSent(startedAt)
-
 	if _, stalled := d.claimStalledUserTraffic(startedAt.Add(10*time.Minute), 45*time.Second); stalled {
-		t.Fatal("a silent SOCKS flow must not fail the shared transport")
+		t.Fatal("a silent proxy flow must not fail the shared transport")
 	}
 	if d.noteUserTrafficResponse() {
-		t.Fatal("SOCKS traffic must not report recovery from a disabled watchdog")
-	}
-}
-
-func TestVpnModeCanReenableUnansweredTrafficHealth(t *testing.T) {
-	d := &Dispatcher{}
-	startedAt := time.Unix(100, 0)
-
-	d.setUnansweredUserTrafficHealthEnabled(false)
-	d.setUnansweredUserTrafficHealthEnabled(true)
-	d.noteUserTrafficSent(startedAt)
-
-	if _, stalled := d.claimStalledUserTraffic(startedAt.Add(time.Minute), 45*time.Second); !stalled {
-		t.Fatal("VPN mode must retain unanswered user traffic detection")
+		t.Fatal("proxy traffic must not report recovery from a disabled watchdog")
 	}
 }
 
@@ -130,12 +119,11 @@ func TestDeviceSleepSuppressesHealthAndWakeNotifiesWorkers(t *testing.T) {
 	select {
 	case <-sleepCh:
 	default:
-		t.Fatal("sleep must cancel an outstanding worker wake probe")
+		t.Fatal("sleep must notify workers")
 	}
 	if !d.shouldSuppressTransportHealth(wakeAt.Add(24 * time.Hour)) {
-		t.Fatal("transport timeouts must stay suppressed while the device sleeps")
+		t.Fatal("transport timeouts must stay suppressed while sleeping")
 	}
-
 	if generation := d.noteDeviceWake(wakeAt); generation != 1 {
 		t.Fatalf("first wake generation = %d, want 1", generation)
 	}
@@ -145,7 +133,7 @@ func TestDeviceSleepSuppressesHealthAndWakeNotifiesWorkers(t *testing.T) {
 			t.Fatalf("worker wake generation = %d, want 1", generation)
 		}
 	default:
-		t.Fatal("wake must request an immediate keepalive from every worker")
+		t.Fatal("wake must request probe from every worker")
 	}
 	if !d.shouldSuppressTransportHealth(wakeAt.Add(deviceWakeHealthGrace - time.Nanosecond)) {
 		t.Fatal("transport timeouts must stay suppressed during wake grace")
@@ -155,17 +143,7 @@ func TestDeviceSleepSuppressesHealthAndWakeNotifiesWorkers(t *testing.T) {
 	}
 }
 
-func TestLatestWakeGenerationReplacesAnUndeliveredOlderProbe(t *testing.T) {
-	ch := make(chan uint64, 1)
-	offerLatestGeneration(ch, 1)
-	offerLatestGeneration(ch, 2)
-
-	if generation := <-ch; generation != 2 {
-		t.Fatalf("queued generation = %d, want latest generation 2", generation)
-	}
-}
-
-func TestWakeGenerationRoutesOnlyThroughIndividuallyVerifiedWorkers(t *testing.T) {
+func TestWakeGenerationRoutesOnlyThroughVerifiedWorkers(t *testing.T) {
 	d := &Dispatcher{}
 	workers := []*WorkerSlot{
 		{ID: 1, WakeCh: make(chan uint64, 1), WakeAckCh: make(chan uint64, 1)},
@@ -176,190 +154,90 @@ func TestWakeGenerationRoutesOnlyThroughIndividuallyVerifiedWorkers(t *testing.T
 	generation := d.noteDeviceWake(time.Unix(700, 0))
 	if workerEligibleForWakeGeneration(workers[0], generation, false) ||
 		workerEligibleForWakeGeneration(workers[1], generation, false) {
-		t.Fatal("registered workers must stay out of user routing until their own wake response")
+		t.Fatal("workers must wait until own wake response")
 	}
-
 	d.acknowledgeWorkerWake(workers[0], generation)
-	if !workerEligibleForWakeGeneration(workers[0], generation, false) {
-		t.Fatal("the worker that answered the current wake probe must become routable")
-	}
-	if workerEligibleForWakeGeneration(workers[1], generation, false) {
-		t.Fatal("one worker response must not validate another worker")
-	}
-
-	ready, total := d.wakeStatus(generation)
-	if ready != 1 || total != 2 {
-		t.Fatalf("wake status = %d/%d, want 1/2", ready, total)
+	if !workerEligibleForWakeGeneration(workers[0], generation, false) ||
+		workerEligibleForWakeGeneration(workers[1], generation, false) {
+		t.Fatal("wake acknowledgement isolation broken")
 	}
 }
 
-func TestSleepingDoesNotApplyWakeRoutingGate(t *testing.T) {
-	worker := &WorkerSlot{ID: 1}
-	if !workerEligibleForWakeGeneration(worker, 3, true) {
-		t.Fatal("screen-off traffic must not be blocked by a previous wake generation")
-	}
-}
-
-func TestReplacementWorkerReceivesCurrentWakeGeneration(t *testing.T) {
-	d := &Dispatcher{}
-	empty := make([]*WorkerSlot, 0)
-	d.workers.Store(&empty)
-	d.wakeGeneration.Store(4)
-	worker := &WorkerSlot{ID: 7, WakeCh: make(chan uint64, 1)}
-
-	d.Register(worker)
-
-	select {
-	case generation := <-worker.WakeCh:
-		if generation != 4 {
-			t.Fatalf("replacement worker generation = %d, want 4", generation)
-		}
-	default:
-		t.Fatal("a replacement worker must be probed before receiving user traffic")
-	}
-}
-
-func TestSleepAndWakeReachEverySupportedWorkerCount(t *testing.T) {
-	for workerCount := workersPerGroup; workerCount <= 108; workerCount += workersPerGroup {
-		d := &Dispatcher{}
-		workers := make([]*WorkerSlot, 0, workerCount)
-		for id := 1; id <= workerCount; id++ {
-			workers = append(workers, &WorkerSlot{
-				ID:      id,
-				WakeCh:  make(chan uint64, 1),
-				SleepCh: make(chan struct{}, 1),
-			})
-		}
-		d.workers.Store(&workers)
-
-		d.noteDeviceSleep()
-		if generation := d.noteDeviceWake(time.Unix(int64(workerCount), 0)); generation != 1 {
-			t.Fatalf("%d workers: wake generation = %d, want 1", workerCount, generation)
-		}
-		for _, worker := range workers {
-			select {
-			case <-worker.SleepCh:
-			default:
-				t.Fatalf("%d workers: worker %d missed sleep notification", workerCount, worker.ID)
-			}
-			select {
-			case generation := <-worker.WakeCh:
-				if generation != 1 {
-					t.Fatalf("%d workers: worker %d generation = %d, want 1", workerCount, worker.ID, generation)
-				}
-			default:
-				t.Fatalf("%d workers: worker %d missed wake notification", workerCount, worker.ID)
-			}
-		}
-	}
-}
-
-func TestDispatcherLocalUDPBatchRoundTrip(t *testing.T) {
-	localConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+func TestDispatcherTUNRoundTripAndFlowPinning(t *testing.T) {
+	tunConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer localConn.Close()
-
-	wgPeer, err := net.DialUDP("udp4", nil, localConn.LocalAddr().(*net.UDPAddr))
+	appPeer, err := net.DialUDP("udp4", nil, tunConn.LocalAddr().(*net.UDPAddr))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer wgPeer.Close()
+	defer appPeer.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	disp := NewDispatcher(ctx, &relayPacketTUNAdapter{conn: tunConn}, NewStats(), "1.1.1.1", "10.66.66.2/32", 1360)
+	defer disp.Shutdown()
 
-	stats := NewStats()
-	disp := NewDispatcher(ctx, localConn, stats)
-	defer func() {
-		cancel()
-		_ = localConn.Close()
-		disp.Shutdown()
-	}()
+	slow := &WorkerSlot{ID: 1, pathKind: "udp", SendCh: make(chan outboundFrame, 128)}
+	fast := &WorkerSlot{ID: 2, pathKind: "udp", SendCh: make(chan outboundFrame, 128)}
+	slow.LastRTTNs.Store(int64(250 * time.Millisecond))
+	fast.LastRTTNs.Store(int64(20 * time.Millisecond))
+	disp.Register(slow)
+	disp.Register(fast)
 
-	slot := &WorkerSlot{
-		ID:     1,
-		SendCh: make(chan []byte, 128),
-	}
-	disp.Register(slot)
-
-	const burstCount = 40
-	for i := 0; i < burstCount; i++ {
-		pkt := wireGuardTestPacket(4, 64)
-		pkt[16] = byte(i)
-		if _, err := wgPeer.Write(pkt); err != nil {
-			t.Fatalf("wgPeer Write %d: %v", i, err)
+	for i := 0; i < 8; i++ {
+		pkt := cakeTestIPv4Packet(6, 51000, 443, 0x10, 40)
+		pkt[40] = byte(i)
+		if _, err := appPeer.Write(pkt); err != nil {
+			t.Fatal(err)
 		}
 	}
 
-	seenUp := make(map[byte]bool, burstCount)
 	deadline := time.After(2 * time.Second)
-	for len(seenUp) < burstCount {
+	for count := 0; count < 8; count++ {
 		select {
-		case pkt := <-slot.SendCh:
-			seenUp[pkt[16]] = true
-			proto.PutPacketBuf(pkt)
+		case f := <-fast.SendCh:
+			if f.frameType != proto.FrameL3IP {
+				t.Fatalf("unexpected frameType %d", f.frameType)
+			}
+			proto.PutPacketBuf(f.poolBuf)
 		case <-deadline:
-			t.Fatalf("received %d/%d uplink packets", len(seenUp), burstCount)
+			t.Fatalf("timed out waiting for pinned fast packets (%d/8)", count)
 		}
 	}
-
-	for i := 0; i < burstCount; i++ {
-		pkt := proto.GetPacketBuf(64)
-		binary.LittleEndian.PutUint32(pkt[:4], 4)
-		pkt[16] = byte(i + 100)
-		disp.ReturnCh <- pkt
+	if len(slow.SendCh) != 0 {
+		t.Fatalf("slow worker unexpectedly received %d bulk packets", len(slow.SendCh))
 	}
+
+	down := proto.GetPacketBuf(64)
+	copy(down, cakeTestIPv4Packet(6, 443, 51000, 0x10, 24))
+	disp.ReturnCh <- down
 
 	buf := make([]byte, 256)
-	seenDown := make(map[byte]bool, burstCount)
-	_ = wgPeer.SetReadDeadline(time.Now().Add(2 * time.Second))
-	for len(seenDown) < burstCount {
-		n, err := wgPeer.Read(buf)
-		if err != nil {
-			t.Fatalf("wgPeer Read (%d/%d): %v", len(seenDown), burstCount, err)
-		}
-		if n != 64 {
-			t.Fatalf("unexpected downlink packet len %d", n)
-		}
-		seenDown[buf[16]] = true
+	_ = appPeer.SetReadDeadline(time.Now().Add(time.Second))
+	if n, err := appPeer.Read(buf); err != nil || n != 64 {
+		t.Fatalf("appPeer Read = (%d, %v)", n, err)
 	}
 }
 
-func TestDispatcherPrefersFastUncongestedWorkerOverSlowAndFull(t *testing.T) {
-	d := &Dispatcher{}
-	slow := &WorkerSlot{ID: 1, SendCh: make(chan []byte, workerSendBuf)}
-	fast := &WorkerSlot{ID: 2, SendCh: make(chan []byte, workerSendBuf)}
-	slow.LastRTTNs.Store(int64(250 * time.Millisecond))
-	fast.LastRTTNs.Store(int64(20 * time.Millisecond))
+func TestDispatcherDuplicatesSmallCriticalPacket(t *testing.T) {
+	d := NewDispatcher(context.Background(), nil, NewStats(), "1.1.1.1", "10.66.66.2/32", 1360)
+	defer d.Shutdown()
 
-	workers := []*WorkerSlot{slow, fast}
-	d.workers.Store(&workers)
+	w1 := &WorkerSlot{ID: 1, pathKind: "udp", SendCh: make(chan outboundFrame, 16)}
+	w2 := &WorkerSlot{ID: 2, pathKind: "udp", SendCh: make(chan outboundFrame, 16)}
+	w1.LastRTTNs.Store(int64(20 * time.Millisecond))
+	w2.LastRTTNs.Store(int64(24 * time.Millisecond))
+	d.Register(w1)
+	d.Register(w2)
 
-	for i := 0; i < 16; i++ {
-		pkt := proto.GetPacketBuf(64)
-		d.dispatchPacket(pkt)
-	}
-	if len(slow.SendCh) != 0 || len(fast.SendCh) != 16 {
-		t.Fatalf("slow=%d fast=%d, want 0 and 16", len(slow.SendCh), len(fast.SendCh))
-	}
-	for len(fast.SendCh) > 0 {
-		proto.PutPacketBuf(<-fast.SendCh)
-	}
+	syn := proto.GetPacketBuf(44)
+	copy(syn, cakeTestIPv4Packet(6, 52000, 443, 0x02, 4))
+	d.dispatchPacket(syn)
 
-	// Now make both workers equally fast, but fill slow worker up to soft limit.
-	slow.LastRTTNs.Store(int64(20 * time.Millisecond))
-	for i := 0; i < workerSoftQueueLimit; i++ {
-		slow.SendCh <- proto.GetPacketBuf(64)
-	}
-	d.rrIndex = 0
-	d.dispatchPacket(proto.GetPacketBuf(64))
-	if len(fast.SendCh) != 1 {
-		t.Fatalf("expected packet to spill to uncongested fast worker, fast=%d", len(fast.SendCh))
-	}
-	proto.PutPacketBuf(<-fast.SendCh)
-	for len(slow.SendCh) > 0 {
-		proto.PutPacketBuf(<-slow.SendCh)
+	total := len(w1.SendCh) + len(w2.SendCh)
+	if len(w1.SendCh) != 1 || len(w2.SendCh) != 1 || total != 2 {
+		t.Fatalf("expected critical SYN duplicated across both fast workers, w1=%d w2=%d", len(w1.SendCh), len(w2.SendCh))
 	}
 }

@@ -12,8 +12,6 @@ import (
 	"net/netip"
 	"strings"
 	"time"
-
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 const (
@@ -42,16 +40,6 @@ const (
 type socks5Dialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 	LookupContextHost(ctx context.Context, host string) ([]string, error)
-}
-
-type netstackSocksDialer struct{ network *netstack.Net }
-
-func (dialer netstackSocksDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	return dialer.network.DialContext(ctx, network, address)
-}
-
-func (dialer netstackSocksDialer) LookupContextHost(ctx context.Context, host string) ([]string, error) {
-	return dialer.network.LookupContextHost(ctx, host)
 }
 
 type socks5Server struct {
@@ -279,7 +267,7 @@ func readSocksHost(reader io.Reader, addressType byte) (string, error) {
 		}
 		return string(value), nil
 	case socksAddressIPv6:
-		return "", fmt.Errorf("IPv6 пока отсутствует в профиле WDTT")
+		return "", fmt.Errorf("IPv6 пока отсутствует в профиле Cake")
 	default:
 		return "", fmt.Errorf("неизвестный тип SOCKS5-адреса %d", addressType)
 	}
@@ -288,7 +276,7 @@ func readSocksHost(reader io.Reader, addressType byte) (string, error) {
 func (server *socks5Server) resolveIPv4(ctx context.Context, host string, port uint16) (string, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		if !ip.Is4() {
-			return "", fmt.Errorf("IPv6 пока отсутствует в профиле WDTT")
+			return "", fmt.Errorf("IPv6 пока отсутствует в профиле Cake")
 		}
 		return net.JoinHostPort(ip.String(), fmt.Sprint(port)), nil
 	}

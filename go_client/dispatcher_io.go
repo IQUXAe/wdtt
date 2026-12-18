@@ -1,102 +1,155 @@
 package main
 
 import (
-	"golang.org/x/net/ipv4"
-	"wdtt.local/proto"
+	"context"
+	"log"
+	"net"
+	"net/netip"
+	"time"
+
+	"cake-net/proto"
 )
+
+func (d *Dispatcher) hasTUN() bool {
+	return d.tunAttached.Load()
+}
+
+func (d *Dispatcher) currentTUN() packetTUNIO {
+	d.tunMu.Lock()
+	tun := d.tun
+	d.tunMu.Unlock()
+	return tun
+}
+
+func (d *Dispatcher) attachRuntimeTUN(tun packetTUNIO, localAddr, dnsServer string, mtu int) {
+	if tun == nil || d.ctx.Err() != nil {
+		return
+	}
+	d.tunMu.Lock()
+	prev := d.tun
+	d.tun = tun
+	first := prev == nil
+	d.tunAttached.Store(true)
+	d.tunMu.Unlock()
+
+	if prev != nil {
+		_ = prev.Close()
+		return
+	}
+	if first {
+		d.initGVisorBridge(localAddr, dnsServer, mtu)
+		d.wg.Add(2)
+		go d.readLoop()
+		go d.writeLoop()
+	}
+}
+
+func (d *Dispatcher) initGVisorBridge(localAddr, dnsServer string, mtu int) {
+	prefix, err := netip.ParsePrefix(localAddr)
+	var addrs []netip.Addr
+	if err == nil && prefix.Addr().IsValid() {
+		addrs = []netip.Addr{prefix.Addr()}
+	} else {
+		addrs = []netip.Addr{netip.MustParseAddr("10.66.66.2")}
+	}
+	var dns []netip.Addr
+	if dAddr, dErr := netip.ParseAddr(dnsServer); dErr == nil {
+		dns = []netip.Addr{dAddr}
+	}
+	ep, err := newGVisorEndpoint(addrs, uint32(mtu), dns, d.handleGVisorTCP, nil)
+	if err != nil {
+		log.Printf("[NETSTACK] L4 TCP bridge disabled: %v", err)
+		return
+	}
+	d.gvisor = ep
+	d.wg.Add(1)
+	go d.pumpGVisorOutbound()
+}
+
+func (d *Dispatcher) readLoop() {
+	defer d.wg.Done()
+	for d.ctx.Err() == nil {
+		tun := d.currentTUN()
+		if tun == nil {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		pkt := proto.GetPacketBuf(proto.DefaultPacketBufSize)
+		n, err := tun.ReadPacket(pkt)
+		if err != nil {
+			proto.PutPacketBuf(pkt)
+			if d.ctx.Err() != nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		if n <= 0 {
+			proto.PutPacketBuf(pkt)
+			continue
+		}
+		if d.stats != nil {
+			d.stats.TotalBytesUp.Add(int64(n))
+		}
+		d.dispatchPacket(pkt[:n])
+	}
+}
 
 func (d *Dispatcher) writeLoop() {
 	defer d.wg.Done()
-	if batchConn := localIPv4BatchConn(d.localConn); batchConn != nil {
-		d.writeBatchLoop(batchConn)
-		return
-	}
 	for {
 		select {
 		case <-d.ctx.Done():
 			return
 		case pkt := <-d.ReturnCh:
 			d.downlinkOrder.Observe(pkt)
-			addrPtr := d.clientAddr.Load()
-			if addrPtr == nil {
-				proto.PutPacketBuf(pkt)
-				continue
+			if tun := d.currentTUN(); tun != nil {
+				if _, err := tun.WritePacket(pkt); err != nil && d.ctx.Err() != nil {
+					proto.PutPacketBuf(pkt)
+					return
+				}
 			}
-			if _, err := d.localConn.WriteTo(pkt, *addrPtr); err != nil && d.ctx.Err() != nil {
-				proto.PutPacketBuf(pkt)
-				return
+			if d.stats != nil {
+				d.stats.TotalBytesDown.Add(int64(len(pkt)))
 			}
-			d.stats.TotalBytesDown.Add(int64(len(pkt)))
 			proto.PutPacketBuf(pkt)
 		}
 	}
 }
 
-func (d *Dispatcher) writeBatchLoop(batchConn *ipv4.PacketConn) {
-	pkts := make([][]byte, localRelayBatchSize)
-	messages := make([]ipv4.Message, localRelayBatchSize)
-	buffers := make([][]byte, localRelayBatchSize)
-
-	for {
-		var first []byte
+func (d *Dispatcher) pumpGVisorOutbound() {
+	defer d.wg.Done()
+	for d.ctx.Err() == nil {
+		pkt := proto.GetPacketBuf(proto.DefaultPacketBufSize)
+		n, ok := d.gvisor.ReadPacketContext(d.ctx, pkt)
+		if !ok {
+			proto.PutPacketBuf(pkt)
+			return
+		}
+		if n <= 0 {
+			proto.PutPacketBuf(pkt)
+			continue
+		}
 		select {
+		case d.ReturnCh <- pkt[:n]:
 		case <-d.ctx.Done():
-			return
-		case p := <-d.ReturnCh:
-			first = p
-		}
-		pkts[0] = first
-		count := d.drainReturnBatch(pkts, 1)
-		if err := d.flushReturnBatch(batchConn, pkts[:count], messages[:count], buffers[:count]); err != nil && d.ctx.Err() != nil {
+			proto.PutPacketBuf(pkt)
 			return
 		}
 	}
 }
 
-func (d *Dispatcher) drainReturnBatch(pkts [][]byte, count int) int {
-	for count < len(pkts) {
-		select {
-		case p := <-d.ReturnCh:
-			pkts[count] = p
-			count++
-		default:
-			return count
-		}
+func (d *Dispatcher) handleGVisorTCP(localConn net.Conn, target netip.AddrPort) {
+	defer localConn.Close()
+	if d.streams == nil {
+		return
 	}
-	return count
-}
-
-func (d *Dispatcher) flushReturnBatch(batchConn *ipv4.PacketConn, pkts [][]byte, messages []ipv4.Message, buffers [][]byte) error {
-	addrPtr := d.clientAddr.Load()
-	if addrPtr == nil {
-		for i := range pkts {
-			proto.PutPacketBuf(pkts[i])
-			pkts[i] = nil
-		}
-		return nil
+	remoteConn, err := d.streams.dialTCP(d.ctx, target)
+	if err != nil {
+		return
 	}
-	addr := *addrPtr
-	var totalBytes int64
-	for i, pkt := range pkts {
-		d.downlinkOrder.Observe(pkt)
-		totalBytes += int64(len(pkt))
-		buffers[i] = pkt
-		messages[i] = ipv4.Message{Buffers: buffers[i : i+1], Addr: addr}
-	}
-	var writeErr error
-	if len(pkts) == 1 {
-		_, writeErr = d.localConn.WriteTo(pkts[0], addr)
-	} else {
-		_, _, _, writeErr = proto.WriteIPv4Batch(batchConn, messages)
-	}
-	for i := range pkts {
-		buffers[i] = nil
-		messages[i] = ipv4.Message{}
-		proto.PutPacketBuf(pkts[i])
-		pkts[i] = nil
-	}
-	if writeErr == nil {
-		d.stats.TotalBytesDown.Add(totalBytes)
-	}
-	return writeErr
+	defer remoteConn.Close()
+	stop := context.AfterFunc(d.ctx, func() { _ = remoteConn.Close() })
+	defer stop()
+	_ = relayBidirectional(localConn, remoteConn)
 }

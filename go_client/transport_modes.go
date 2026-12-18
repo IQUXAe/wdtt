@@ -15,4 +15,4 @@ func validateTransportExperiment(value string) error {
 	return errors.New("unknown transport mode")
 }
 
-func (d *Dispatcher) isUserPacket(p []byte) bool { return isWireGuardUserDataPacket(p) }
+func (d *Dispatcher) isUserPacket(p []byte) bool { return isUserTrafficIPPacket(p) }

@@ -20,8 +20,6 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"github.com/yosida95/uritemplate/v3"
 	"golang.org/x/net/http2"
-	"golang.zx2c4.com/wireguard/tun"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 func warpMasqueTLSConfig(cfg *warpMasqueConfig, sni string, protocol warpMasqueProtocol) (*tls.Config, error) {
@@ -97,7 +95,7 @@ func (outer *warpMasqueOuter) close() {
 		_ = outer.h3Transport.Close()
 	}
 	if outer.quicConn != nil {
-		_ = outer.quicConn.CloseWithError(0, "WDTT shutdown")
+		_ = outer.quicConn.CloseWithError(0, "cake shutdown")
 	}
 	if outer.udpConn != nil {
 		_ = outer.udpConn.Close()
@@ -186,8 +184,7 @@ func connectWarpMasqueH3(ctx context.Context, cfg *warpMasqueConfig, tlsConfig *
 
 type warpMasqueTransport struct {
 	protocol warpMasqueProtocol
-	device   tun.Device
-	network  *netstack.Net
+	endpoint *gVisorEndpoint
 	outer    *warpMasqueOuter
 	done     chan struct{}
 	close    sync.Once
@@ -204,7 +201,7 @@ func startWarpMasqueTransport(ctx context.Context, cfg *warpMasqueConfig, sni st
 		localAddresses = append(localAddresses, v6)
 	}
 	dnsServers := []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("1.0.0.1")}
-	device, network, err := netstack.CreateNetTUN(localAddresses, dnsServers, warpMasqueMTU)
+	endpoint, err := newGVisorEndpoint(localAddresses, warpMasqueMTU, dnsServers, nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("создание MASQUE netstack: %w", err)
 	}
@@ -214,14 +211,13 @@ func startWarpMasqueTransport(ctx context.Context, cfg *warpMasqueConfig, sni st
 	timeout.Stop()
 	if err != nil {
 		cancel()
-		_ = device.Close()
+		endpoint.Close()
 		return nil, err
 	}
 	outer.cancel = cancel
 	transport := &warpMasqueTransport{
 		protocol: protocol,
-		device:   device,
-		network:  network,
+		endpoint: endpoint,
 		outer:    outer,
 		done:     make(chan struct{}),
 	}
@@ -247,8 +243,8 @@ func (transport *warpMasqueTransport) Close() {
 		if transport.outer != nil {
 			transport.outer.close()
 		}
-		if transport.device != nil {
-			_ = transport.device.Close()
+		if transport.endpoint != nil {
+			transport.endpoint.Close()
 		}
 	})
 }
@@ -262,15 +258,12 @@ func (transport *warpMasqueTransport) startPumps(ctx context.Context) {
 	}
 	go func() {
 		buffer := make([]byte, warpMasqueMTU+warpPacketHeadroom)
-		bufs := [][]byte{buffer[warpPacketHeadroom:]}
-		sizes := []int{0}
 		for {
-			_, err := transport.device.Read(bufs, sizes, 0)
-			if err != nil {
-				fail(err)
+			n, ok := transport.endpoint.ReadPacketContext(ctx, buffer[warpPacketHeadroom:])
+			if !ok {
+				fail(nil)
 				return
 			}
-			n := sizes[0]
 			if n <= 0 {
 				continue
 			}
@@ -280,10 +273,7 @@ func (transport *warpMasqueTransport) startPumps(ctx context.Context) {
 				return
 			}
 			if len(icmp) > 0 {
-				if _, err := transport.device.Write([][]byte{icmp}, 0); err != nil {
-					fail(err)
-					return
-				}
+				transport.endpoint.InjectIPPacket(icmp)
 			}
 		}
 	}()
@@ -294,10 +284,7 @@ func (transport *warpMasqueTransport) startPumps(ctx context.Context) {
 				fail(err)
 				return
 			}
-			if _, err := transport.device.Write([][]byte{packet}, 0); err != nil {
-				fail(err)
-				return
-			}
+			transport.endpoint.InjectIPPacket(packet)
 		}
 	}()
 	go func() {
@@ -315,5 +302,5 @@ func (transport *warpMasqueTransport) DialContext(ctx context.Context, target st
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, warpInnerDialTimeout)
 	defer cancel()
-	return transport.network.DialContext(dialCtx, "tcp", target)
+	return transport.endpoint.DialTCPContext(dialCtx, target)
 }

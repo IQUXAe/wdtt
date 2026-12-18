@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
-func randomTestWGKey(t *testing.T) string {
+func randomTestKey(t *testing.T) string {
 	t.Helper()
 	var buf [32]byte
 	if _, err := rand.Read(buf[:]); err != nil {
@@ -21,7 +21,7 @@ func randomTestWGKey(t *testing.T) string {
 
 func TestDecodeNativeStartupSecrets(t *testing.T) {
 	want := nativeStartupSecrets{
-		Link:              "wdtt://key@example.com:56000?pk=a&sk=b&addr=10.66.66.2/32",
+		Link:              "cake://key@example.com:56000?pk=a&sk=b&addr=10.66.66.2/32",
 		ObfsKey:           "obfs-override",
 		ServerPublicKey:   "srv-pub",
 		ClientPrivateKey:  "cli-priv",
@@ -79,8 +79,8 @@ func TestResolveClientProfileFromLinkAndDynamicOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srvPub := randomTestWGKey(t)
-	cliPriv := randomTestWGKey(t)
+	srvPub := randomTestKey(t)
+	cliPriv := randomTestKey(t)
 	link, err := proto.FormatLink(proto.ClientProfile{
 		Host:             "vpn.example.com",
 		Port:             56000,

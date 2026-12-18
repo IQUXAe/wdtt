@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
 const (
@@ -24,16 +24,11 @@ const (
 	unansweredUserTrafficTimeout = 45 * time.Second
 	readBufSize                  = proto.DefaultPacketBufSize
 	socketBufSize                = 4 * 1024 * 1024
-	keepaliveInterval            = 5 * time.Second
+	keepaliveInterval            = 2 * time.Second
 	workerWakeProbeRetryInterval = 3 * time.Second
 	workerWakeProbeTimeout       = 12 * time.Second
 	healthMonitorSuspendGap      = 30 * time.Second
 )
-
-type relayWriters struct {
-	writeData      func([]byte) error
-	writeKeepalive func(time.Time) bool
-}
 
 func filterNonUDPCandidates(candidates []turnEndpoint) []turnEndpoint {
 	filtered := candidates[:0]
@@ -45,65 +40,10 @@ func filterNonUDPCandidates(candidates []turnEndpoint) []turnEndpoint {
 	return filtered
 }
 
-func newRelayWriters(
-	relay net.PacketConn,
-	peer *net.UDPAddr,
-	wrapKey []byte,
-	obfsCfg *proto.ObfsConfig,
-	obfsWrite *proto.ObfsState,
-	lastKeepaliveSentAt *atomic.Int64,
-	slot *WorkerSlot,
-) (writeData func([]byte) error, writeKeepalive func(time.Time) bool) {
-	var relayWriteMu sync.Mutex
-	wireWriteBuf := make([]byte, 0, readBufSize+proto.MaxWireOverhead)
-	var lastWriteDeadline time.Time
-	tier := proto.PathTierFromKind(slot.pathKind)
-
-	writeControl := func(payload []byte, timeout time.Duration) error {
-		relayWriteMu.Lock()
-		defer relayWriteMu.Unlock()
-		wire, err := proto.SealControl(wireWriteBuf[:0], wrapKey, payload, obfsCfg, obfsWrite)
-		if err != nil {
-			return err
-		}
-		wireWriteBuf = wire[:0]
-		_ = relay.SetWriteDeadline(time.Now().Add(timeout))
-		_, err = relay.WriteTo(wire, peer)
-		_ = relay.SetWriteDeadline(time.Time{})
-		lastWriteDeadline = time.Time{}
-		return err
-	}
-	writeData = func(wgPacket []byte) error {
-		relayWriteMu.Lock()
-		defer relayWriteMu.Unlock()
-		wire, err := proto.MaskData(wireWriteBuf[:0], wrapKey, wgPacket, obfsCfg, obfsWrite)
-		if err != nil {
-			return err
-		}
-		wireWriteBuf = wire[:0]
-		if now := time.Now(); lastWriteDeadline.IsZero() || now.Sub(lastWriteDeadline) >= writeDeadlineRefreshInterval {
-			_ = relay.SetWriteDeadline(now.Add(dataWriteTimeout))
-			lastWriteDeadline = now
-		}
-		_, err = relay.WriteTo(wire, peer)
-		return err
-	}
-	writeKeepalive = func(_ time.Time) bool {
-		lastKeepaliveSentAt.Store(time.Now().UnixNano())
-		if err := writeControl([]byte{proto.KeepaliveByte}, 5*time.Second); err != nil {
-			return false
-		}
-		_ = writeControl(proto.EncodePathFeedback(tier, slot.LastRTTNs.Load()), 5*time.Second)
-		return true
-	}
-	return writeData, writeKeepalive
-}
-
 func bindSessionAutoLease(
 	ctx context.Context,
 	tp *TurnParams,
 	candidates []turnEndpoint,
-	preferTURNStream bool,
 ) (context.Context, *connectionLease, *time.Timer, []turnEndpoint, func(error), error) {
 	if tp.Auto == nil {
 		return ctx, nil, nil, candidates, func(error) {}, nil
@@ -131,7 +71,6 @@ func bindSessionAutoLease(
 		}
 		autoLease.finish(failure, outerCtx.Err() != nil)
 	}
-	_ = preferTURNStream
 	return ctx, autoLease, startupTimer, []turnEndpoint{autoLease.path.endpoint}, cleanup, nil
 }
 
@@ -149,8 +88,8 @@ func RunSession(
 	turnCandidateRetry int,
 	onTURNAllocated func(),
 ) (sessionErr error) {
-	if len(tp.WrapKey) != proto.WrapKeyLen {
-		return fmt.Errorf("FATAL_AUTH: отсутствует ObfsKey")
+	if len(tp.WrapKey) != proto.ObfsKeyLen {
+		return fmt.Errorf("FATAL_AUTH: отсутствует obfs_key")
 	}
 	if len(creds.TurnURLs) == 0 {
 		return fmt.Errorf("нет TURN URL в учетных данных")
@@ -165,7 +104,7 @@ func RunSession(
 		return fmt.Errorf("нет пригодных TURN URL в учетных данных")
 	}
 
-	ctx, autoLease, startupTimer, candidates, releaseLease, err := bindSessionAutoLease(ctx, tp, candidates, preferTURNStream)
+	ctx, autoLease, startupTimer, candidates, releaseLease, err := bindSessionAutoLease(ctx, tp, candidates)
 	if err != nil {
 		return err
 	}
@@ -204,36 +143,38 @@ func authenticateSessionHello(
 	sel turnSelection,
 	autoLease *connectionLease,
 	startupTimer *time.Timer,
-) (*proto.ObfsConfig, *proto.ObfsState, time.Duration, error) {
-	obfsCfg, obfsWrite := proto.NewObfsConfig(), proto.NewObfsState()
+) (*proto.WorkerCipher, time.Duration, error) {
 	if autoLease != nil {
 		autoLease.setStage("hello")
 	}
 	helloStarted := time.Now()
-	helloErr := SendHello(
-		sessCtx, sel.relay, peer, tp.WrapKey, obfsCfg, obfsWrite,
-		transportSession,
-		proto.Worker{Slot: uint32(sessionID), Attempt: d.workerAttempt.Add(1)},
+	keys, helloErr := AuthenticateSession(
+		sessCtx, sel.relay, peer, tp.WrapKey, tp.Profile,
+		transportSession, uint16(sessionID), d.workerAttempt.Add(1),
 	)
 	if helloErr != nil {
 		errStr := helloErr.Error()
 		if strings.Contains(errStr, "FATAL_AUTH") || strings.Contains(errStr, "FATAL_TRANSPORT") || strings.Contains(errStr, "WRAP_AUTH_TIMEOUT") {
-			return nil, nil, 0, helloErr
+			return nil, 0, helloErr
 		}
-		return nil, nil, 0, fmt.Errorf("подключение канала: %w", helloErr)
+		return nil, 0, fmt.Errorf("подключение канала: %w", helloErr)
+	}
+	wc, err := proto.NewWorkerCipher(keys, uint16(sessionID), true)
+	if err != nil {
+		return nil, 0, fmt.Errorf("FATAL_TRANSPORT: worker cipher: %w", err)
 	}
 	if autoLease != nil {
 		if !startupTimer.Stop() || ctx.Err() != nil {
-			return nil, nil, 0, context.DeadlineExceeded
+			return nil, 0, context.DeadlineExceeded
 		}
 		if !autoLease.accept() {
-			return nil, nil, 0, context.Canceled
+			return nil, 0, context.Canceled
 		}
 		if sel.masque != "" {
 			tp.Masque.markPreferred(sel.masque)
 		}
 	}
-	return obfsCfg, obfsWrite, time.Since(helloStarted), nil
+	return wc, time.Since(helloStarted), nil
 }
 
 func runAuthenticatedSession(
@@ -263,11 +204,11 @@ func runAuthenticatedSession(
 		sessionWg.Wait()
 	}()
 
-	obfsCfg, obfsWrite, initialRTT, err := authenticateSessionHello(ctx, sessCtx, tp, peer, d, sessionID, transportSession, sel, autoLease, startupTimer)
+	wc, initialRTT, err := authenticateSessionHello(ctx, sessCtx, tp, peer, d, sessionID, transportSession, sel, autoLease, startupTimer)
 	if err != nil {
 		return err
 	}
-	log.Printf("[HEALTH] сервер ответил на приветствие")
+	log.Printf("[HEALTH] сервер ответил на приветствие (Cake %s, %s)", proto.CakeVersion, proto.CipherName(wc.CipherSuite()))
 	if onReady != nil {
 		onReady()
 	}
@@ -278,7 +219,7 @@ func runAuthenticatedSession(
 
 	slot := registerWorkerSlot(sessCtx, d, sessionID, sel, autoLease, initialRTT)
 	defer d.Unregister(slot)
-	return runSessionWorkerLoops(sessCtx, sessCancel, &sessionWg, d, slot, sessionID, sel, peer, tp.WrapKey, obfsCfg, obfsWrite)
+	return runSessionWorkerLoops(sessCtx, sessCancel, &sessionWg, d, slot, sessionID, sel, peer, wc)
 }
 
 func runSessionWorkerLoops(
@@ -290,27 +231,20 @@ func runSessionWorkerLoops(
 	sessionID int,
 	sel turnSelection,
 	peer *net.UDPAddr,
-	wrapKey []byte,
-	obfsCfg *proto.ObfsConfig,
-	obfsWrite *proto.ObfsState,
+	wc *proto.WorkerCipher,
 ) error {
-	var measuredPackets <-chan proto.TimedDatagram
-	if slot.queue != nil {
-		measuredPackets = slot.queue.Items
-	}
-	var lastServerRxAt, lastKeepaliveSentAt atomic.Int64
+	var lastServerRxAt atomic.Int64
 	lastServerRxAt.Store(time.Now().UnixNano())
 	var wakeReauthentication atomic.Bool
-	writeData, writeKeepalive := newRelayWriters(sel.relay, peer, wrapKey, obfsCfg, obfsWrite, &lastKeepaliveSentAt, slot)
-	batcher, _ := sel.relay.(batchWriteController)
+	writer := newSessionWriter(sel.relay, peer, wc, slot)
 
 	var proxyWg sync.WaitGroup
 	proxyWg.Add(5)
-	go runKeepaliveLoop(sessCtx, sessCancel, &proxyWg, writeKeepalive)
-	go runSessionWakeMonitor(sessCtx, sessCancel, &proxyWg, slot, sessionID, writeKeepalive, &wakeReauthentication)
+	go runKeepaliveLoop(sessCtx, sessCancel, &proxyWg, writer.sendKeepaliveAndTelemetry)
+	go runSessionWakeMonitor(sessCtx, sessCancel, &proxyWg, slot, sessionID, writer.sendKeepaliveAndTelemetry, &wakeReauthentication)
 	go runSessionHealthMonitor(sessCtx, sessCancel, &proxyWg, d, slot, sessionID, &lastServerRxAt)
-	go runSessionSendLoop(sessCtx, sessCancel, &proxyWg, d, slot, sessionID, measuredPackets, writeData, batcher)
-	go runSessionRecvLoop(sessCtx, sessCancel, &proxyWg, d, slot, sessionID, sel.relay, wrapKey, &lastServerRxAt, &lastKeepaliveSentAt)
+	go runSessionSendLoop(sessCtx, sessCancel, &proxyWg, d, slot, sessionID, writer)
+	go runSessionRecvLoop(sessCtx, sessCancel, &proxyWg, d, slot, sessionID, sel.relay, wc, &lastServerRxAt)
 
 	proxyWg.Wait()
 	sessCancel()
@@ -337,7 +271,7 @@ func registerWorkerSlot(
 	slot := &WorkerSlot{
 		pathKind:  confirmedPath,
 		ID:        sessionID,
-		SendCh:    make(chan []byte, workerSendBuf),
+		SendCh:    make(chan outboundFrame, workerSendBuf),
 		WakeCh:    make(chan uint64, 1),
 		SleepCh:   make(chan struct{}, 1),
 		WakeAckCh: make(chan uint64, 1),

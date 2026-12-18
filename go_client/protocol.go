@@ -1,13 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net"
 	"time"
 
-	"wdtt.local/proto"
+	"cake-net/proto"
 )
 
 const (
@@ -15,8 +14,8 @@ const (
 	helloRetryInterval = 1500 * time.Millisecond
 )
 
-func writeHelloControlPacket(conn net.PacketConn, peer net.Addr, obfsKey, payload []byte, obfsCfg *proto.ObfsConfig, obfsState *proto.ObfsState) error {
-	wire, err := proto.SealControl(nil, obfsKey, payload, obfsCfg, obfsState)
+func writeHelloControlPacket(conn net.PacketConn, peer net.Addr, obfsKey, payload []byte, ctrlCfg *proto.ControlConfig) error {
+	wire, err := proto.SealControl(nil, obfsKey, payload, ctrlCfg)
 	if err != nil {
 		return fmt.Errorf("шифрование приветствия: %w", err)
 	}
@@ -31,24 +30,45 @@ func writeHelloControlPacket(conn net.PacketConn, peer net.Addr, obfsKey, payloa
 	return nil
 }
 
-// SendHello attaches this worker to its server-side multipath relay over an
-// AEAD-authenticated RTP control packet and waits for HelloReplyOK.
-func SendHello(
+// AuthenticateSession performs the 1-RTT Cake X25519+PSK handshake for one
+// worker slot and derives single-pass AEAD SessionKeys.
+func AuthenticateSession(
 	ctx context.Context,
 	conn net.PacketConn,
 	peer net.Addr,
 	obfsKey []byte,
-	obfsCfg *proto.ObfsConfig,
-	obfsState *proto.ObfsState,
-	transportSession string,
-	worker proto.Worker,
-) error {
-	payload, err := proto.FormatHello(transportSession, worker)
+	profile proto.ClientProfile,
+	sessionID string,
+	slot uint16,
+	attempt uint64,
+) (proto.SessionKeys, error) {
+	clientPriv, err := proto.ValidateX25519Key(profile.ClientPrivateKey)
 	if err != nil {
-		return fmt.Errorf("FATAL_TRANSPORT: %w", err)
+		return proto.SessionKeys{}, fmt.Errorf("FATAL_AUTH: некорректный client_private_key: %w", err)
 	}
-	if err := writeHelloControlPacket(conn, peer, obfsKey, payload, obfsCfg, obfsState); err != nil {
-		return err
+	defer proto.ZeroBytes(clientPriv)
+	serverPub, err := proto.ValidateX25519Key(profile.ServerPublicKey)
+	if err != nil {
+		return proto.SessionKeys{}, fmt.Errorf("FATAL_AUTH: некорректный server_public_key: %w", err)
+	}
+	ephPriv, ephPub, err := proto.GenerateRawX25519KeyPair()
+	if err != nil {
+		return proto.SessionKeys{}, fmt.Errorf("FATAL_TRANSPORT: %w", err)
+	}
+	defer proto.ZeroBytes(ephPriv[:])
+
+	payload, err := proto.FormatClientHello(
+		sessionID, slot, attempt,
+		clientPriv, serverPub, ephPub[:],
+		proto.PreferredCipherCaps(),
+	)
+	if err != nil {
+		return proto.SessionKeys{}, fmt.Errorf("FATAL_TRANSPORT: %w", err)
+	}
+
+	ctrlCfg := proto.NewControlConfig()
+	if err := writeHelloControlPacket(conn, peer, obfsKey, payload, ctrlCfg); err != nil {
+		return proto.SessionKeys{}, err
 	}
 	stopRead := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
 	defer stopRead()
@@ -56,36 +76,42 @@ func SendHello(
 
 	overallDeadline := time.Now().Add(helloTimeout)
 	nextRetry := time.Now().Add(helloRetryInterval)
-	wireBuf, plainBuf := make([]byte, 2048), make([]byte, 2048)
+	wireBuf, plainBuf := make([]byte, proto.DefaultPacketBufSize), make([]byte, proto.DefaultPacketBufSize)
 	for {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("отмена ожидания ответа сервера: %w", err)
+			return proto.SessionKeys{}, fmt.Errorf("отмена ожидания ответа сервера: %w", err)
 		}
 		now := time.Now()
 		if !now.Before(overallDeadline) {
-			return fmt.Errorf("WRAP_AUTH_TIMEOUT: сервер не ответил на приветствие")
+			return proto.SessionKeys{}, fmt.Errorf("WRAP_AUTH_TIMEOUT: сервер не ответил на приветствие")
 		}
 		readDeadline := nextRetry
 		if overallDeadline.Before(readDeadline) {
 			readDeadline = overallDeadline
 		}
 		if err := conn.SetReadDeadline(readDeadline); err != nil {
-			return fmt.Errorf("установка дедлайна: %w", err)
+			return proto.SessionKeys{}, fmt.Errorf("установка дедлайна: %w", err)
 		}
 		n, _, err := conn.ReadFrom(wireBuf)
 		if err != nil {
 			if retryErr := handleHelloReadError(ctx, err, overallDeadline); retryErr == nil {
-				if sendErr := writeHelloControlPacket(conn, peer, obfsKey, payload, obfsCfg, obfsState); sendErr != nil {
-					return sendErr
+				if sendErr := writeHelloControlPacket(conn, peer, obfsKey, payload, ctrlCfg); sendErr != nil {
+					return proto.SessionKeys{}, sendErr
 				}
 				nextRetry = time.Now().Add(helloRetryInterval)
 				continue
 			} else {
-				return retryErr
+				return proto.SessionKeys{}, retryErr
 			}
 		}
-		if isHelloReplyOK(obfsKey, wireBuf[:n], plainBuf) {
-			return nil
+		if suite, srvEphPub, ok := parseServerHelloReply(obfsKey, wireBuf[:n], plainBuf); ok {
+			keys, err := proto.DeriveClientSession(
+				suite, clientPriv, ephPriv[:], serverPub, srvEphPub, obfsKey, sessionID,
+			)
+			if err != nil {
+				return proto.SessionKeys{}, fmt.Errorf("FATAL_AUTH: derive session: %w", err)
+			}
+			return keys, nil
 		}
 	}
 }
@@ -103,13 +129,13 @@ func handleHelloReadError(ctx context.Context, err error, overallDeadline time.T
 	return fmt.Errorf("чтение ответа сервера: %w", err)
 }
 
-func isHelloReplyOK(obfsKey, raw, plainBuf []byte) bool {
+func parseServerHelloReply(obfsKey, raw, plainBuf []byte) (uint8, []byte, bool) {
 	if !proto.IsControlPacket(raw) {
-		return false
+		return 0, nil, false
 	}
-	m, openErr := proto.OpenControl(obfsKey, raw, plainBuf)
-	if openErr != nil || (m == 1 && plainBuf[0] == proto.KeepaliveByte) {
-		return false
+	plain, err := proto.OpenControl(obfsKey, raw, plainBuf)
+	if err != nil {
+		return 0, nil, false
 	}
-	return bytes.Equal(plainBuf[:m], proto.HelloReplyOK)
+	return proto.ParseServerHelloOK(plain)
 }

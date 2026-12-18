@@ -134,7 +134,7 @@ func (p *teamsProvider) read() (teamsDisk, error) {
 	if len(data) < gcm.NonceSize() {
 		return d, &teamsFailure{"storage", "STORAGE"}
 	}
-	raw, err := gcm.Open(nil, data[:gcm.NonceSize()], data[gcm.NonceSize():], []byte("wdtt-teams-v1"))
+	raw, err := gcm.Open(nil, data[:gcm.NonceSize()], data[gcm.NonceSize():], []byte("cake-teams-v1"))
 	if err != nil || json.Unmarshal(raw, &d) != nil || d.Version != 1 || d.Groups == nil || len(d.Groups) > 16 || len(d.Attempts) > 40 {
 		return teamsDisk{}, &teamsFailure{"storage", "STORAGE"}
 	}
@@ -152,7 +152,7 @@ func (p *teamsProvider) save(d teamsDisk) error {
 	if _, err = rand.Read(nonce); err != nil {
 		return &teamsFailure{"storage", "STORAGE"}
 	}
-	data := gcm.Seal(nonce, nonce, raw, []byte("wdtt-teams-v1"))
+	data := gcm.Seal(nonce, nonce, raw, []byte("cake-teams-v1"))
 	f, err := os.CreateTemp(filepath.Dir(p.path), ".teams-*")
 	if err != nil {
 		return &teamsFailure{"storage", "STORAGE"}
