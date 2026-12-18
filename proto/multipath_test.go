@@ -17,8 +17,8 @@ func TestPathFeedbackRoundTripAndClamping(t *testing.T) {
 	if !ok || tier != PathTierStream || rtt != int64(65535*time.Millisecond) {
 		t.Fatalf("clamped = (%d, %v, %v)", tier, rtt, ok)
 	}
-	if _, _, ok := DecodePathFeedback([]byte{KeepaliveByte}); ok {
-		t.Fatal("keepalive byte misclassified as path feedback")
+	if _, _, ok := DecodePathFeedback([]byte{0xFF}); ok {
+		t.Fatal("single byte misclassified as path feedback")
 	}
 }
 

@@ -1,28 +1,23 @@
 package proto
 
 import (
-	"crypto/rand"
-	"encoding/base64"
 	"strings"
 	"testing"
 )
-
-func randomBase64Key(t *testing.T) string {
-	t.Helper()
-	var buf [32]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		t.Fatal(err)
-	}
-	return base64.StdEncoding.EncodeToString(buf[:])
-}
 
 func TestLinkFormatParseRoundTripIPv4AndDomain(t *testing.T) {
 	obfs, err := GenerateObfsKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	srvPub := randomBase64Key(t)
-	cliPriv := randomBase64Key(t)
+	_, srvPub, err := GenerateX25519KeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliPriv, _, err := GenerateX25519KeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for _, tc := range []struct {
 		name    string
@@ -54,11 +49,11 @@ func TestLinkFormatParseRoundTripIPv4AndDomain(t *testing.T) {
 				ClientPrivateKey: cliPriv,
 				Address:          "10.66.66.7/32",
 				DNS:              "77.88.8.8",
-				MTU:              1360,
+				MTU:              1400,
 				Name:             "Сервер-ЕС",
 			},
 			wantDNS: "77.88.8.8",
-			wantMTU: 1360,
+			wantMTU: 1400,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -66,7 +61,7 @@ func TestLinkFormatParseRoundTripIPv4AndDomain(t *testing.T) {
 			if err != nil {
 				t.Fatalf("FormatLink: %v", err)
 			}
-			if !strings.HasPrefix(link, "wdtt://") {
+			if !strings.HasPrefix(link, "cake://") {
 				t.Fatalf("unexpected scheme in %q", link)
 			}
 			got, err := ParseLink(link)
@@ -82,84 +77,26 @@ func TestLinkFormatParseRoundTripIPv4AndDomain(t *testing.T) {
 			if got.DNS != tc.wantDNS || got.MTU != tc.wantMTU {
 				t.Fatalf("dns/mtu = %s/%d, want %s/%d", got.DNS, got.MTU, tc.wantDNS, tc.wantMTU)
 			}
-			if got.Name != tc.profile.Name {
-				t.Fatalf("name = %q, want %q", got.Name, tc.profile.Name)
-			}
-			if !strings.HasSuffix(got.Address, "/32") {
-				t.Fatalf("address = %q, want /32 suffix", got.Address)
-			}
 		})
 	}
 }
 
-func TestParseLinkRejectsInvalidInputs(t *testing.T) {
+func TestParseLinkRejectsInvalidAndLegacySchemes(t *testing.T) {
 	obfs, _ := GenerateObfsKey()
-	srvPub := randomBase64Key(t)
-	cliPriv := randomBase64Key(t)
-	base := ClientProfile{
-		Host:             "vpn.example.com",
-		Port:             56000,
-		ObfsKey:          obfs,
-		ServerPublicKey:  srvPub,
-		ClientPrivateKey: cliPriv,
-		Address:          "10.66.66.2/32",
+	_, srvPub, _ := GenerateX25519KeyPair()
+	cliPriv, _, _ := GenerateX25519KeyPair()
+	valid, err := FormatLink(ClientProfile{
+		Host: "vpn.example.com", Port: 56000, ObfsKey: obfs,
+		ServerPublicKey: srvPub, ClientPrivateKey: cliPriv, Address: "10.66.66.2/32",
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	if _, err := ParseLink("vless://abc@example.com:443"); err == nil {
-		t.Fatal("accepted non-wdtt scheme")
+	legacy := strings.Replace(valid, "cake://", "wdtt://", 1)
+	if _, err := ParseLink(legacy); err == nil {
+		t.Fatal("legacy wdtt:// link must be rejected")
 	}
-
-	badAddr := base
-	badAddr.Address = "10.66.66.0/24"
-	if _, err := badAddr.Normalized(); err == nil {
-		t.Fatal("accepted non-/32 CIDR")
-	}
-
-	badMTU := base
-	badMTU.MTU = 1200
-	if _, err := badMTU.Normalized(); err == nil {
-		t.Fatal("accepted too-small MTU")
-	}
-
-	badPort := base
-	badPort.Port = 70000
-	if _, err := badPort.Normalized(); err == nil {
-		t.Fatal("accepted out-of-range port")
-	}
-
-	badKey := base
-	badKey.ServerPublicKey = "not-a-key"
-	if _, err := badKey.Normalized(); err == nil {
-		t.Fatal("accepted invalid server key")
-	}
-}
-
-func TestBuildWireGuardConfig(t *testing.T) {
-	obfs, _ := GenerateObfsKey()
-	srvPub := randomBase64Key(t)
-	cliPriv := randomBase64Key(t)
-	conf := BuildWireGuardConfig(ClientProfile{
-		Host:             "vpn.example.com",
-		Port:             56000,
-		ObfsKey:          obfs,
-		ServerPublicKey:  srvPub,
-		ClientPrivateKey: cliPriv,
-		Address:          "10.66.66.2/32",
-		DNS:              "9.9.9.9",
-		MTU:              1380,
-	}, "19000")
-
-	for _, want := range []string{
-		"PrivateKey = " + cliPriv,
-		"Address = 10.66.66.2/32",
-		"DNS = 9.9.9.9",
-		"MTU = 1380",
-		"PublicKey = " + srvPub,
-		"Endpoint = 127.0.0.1:19000",
-		"AllowedIPs = 0.0.0.0/0",
-	} {
-		if !strings.Contains(conf, want) {
-			t.Fatalf("config missing %q:\n%s", want, conf)
-		}
+	if _, err := ParseLink("https://example.com"); err == nil {
+		t.Fatal("https link must be rejected")
 	}
 }

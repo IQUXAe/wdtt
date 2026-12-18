@@ -176,21 +176,21 @@ func (q *TransportQueue) Run(ctx context.Context, side, mode string) {
 	}
 }
 
-// TransportOrder observes visible WireGuard transport headers to detect packet reordering.
-// A lower counter proves reordering or duplication, not packet loss; key rotation uses a bounded map.
+// TransportOrder observes IPv4 TCP sequence numbers to detect downlink packet reordering.
+// A lower sequence proves reordering or duplication, not packet loss; flows use a bounded map.
 type TransportOrder struct {
 	mu                       sync.Mutex
 	highest                  map[uint32]uint64
 	packets, late, maxBehind uint64
 }
 
-// Observe inspects a WireGuard type-4 transport packet's receiver index and counter.
+// Observe inspects an IPv4 TCP packet's 5-tuple flow key and TCP sequence number.
 func (o *TransportOrder) Observe(p []byte) {
-	if !MetricsEnabled.Load() || len(p) < 32 || binary.LittleEndian.Uint32(p[:4]) != 4 {
+	if !MetricsEnabled.Load() || len(p) < 40 || p[0]>>4 != 4 || p[9] != 6 {
 		return
 	}
-	key := binary.LittleEndian.Uint32(p[4:8])
-	seq := binary.LittleEndian.Uint64(p[8:16])
+	key := ComputeFlowID(p)
+	seq := uint64(binary.BigEndian.Uint32(p[24:28]))
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.highest == nil {

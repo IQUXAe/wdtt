@@ -11,15 +11,14 @@ import (
 )
 
 const (
-	DefaultDNS       = "1.1.1.1"
-	DefaultMTU       = 1280
-	MinMTU           = 1280
-	MaxMTU           = 1500
-	DefaultKeepalive = 25
-	wgKeyLen         = 32
+	CakeVersion = "0.1.0"
+	DefaultDNS  = "1.1.1.1"
+	DefaultMTU  = 1360
+	MinMTU      = 1280
+	MaxMTU      = 1500
 )
 
-// ClientProfile describes a static Xray-style WDTT client configuration.
+// ClientProfile describes a Cake client profile imported from a cake:// link.
 type ClientProfile struct {
 	Host             string
 	Port             int
@@ -30,21 +29,6 @@ type ClientProfile struct {
 	DNS              string
 	MTU              int
 	Name             string
-}
-
-// ValidateWGKey decodes a 32-byte WireGuard Curve25519 key encoded in base64.
-func ValidateWGKey(encoded string) ([]byte, error) {
-	clean := strings.TrimSpace(encoded)
-	if clean == "" {
-		return nil, errors.New("empty WireGuard key")
-	}
-	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
-		raw, err := enc.DecodeString(clean)
-		if err == nil && len(raw) == wgKeyLen {
-			return raw, nil
-		}
-	}
-	return nil, errors.New("invalid WireGuard key: expected 32-byte base64")
 }
 
 // NormalizeClientAddress validates an IPv4 /32 address (with or without /32 suffix)
@@ -74,8 +58,7 @@ func NormalizeClientAddress(addr string) (string, error) {
 }
 
 func normalizeHost(host string) (string, error) {
-	clean := strings.TrimSpace(host)
-	clean = strings.TrimSuffix(clean, ".")
+	clean := strings.TrimSuffix(strings.TrimSpace(host), ".")
 	if clean == "" {
 		return "", errors.New("empty server host")
 	}
@@ -108,11 +91,11 @@ func (p ClientProfile) Normalized() (ClientProfile, error) {
 	if err != nil {
 		return ClientProfile{}, err
 	}
-	srvPubRaw, err := ValidateWGKey(p.ServerPublicKey)
+	srvPubRaw, err := ValidateX25519Key(p.ServerPublicKey)
 	if err != nil {
 		return ClientProfile{}, fmt.Errorf("server public key: %w", err)
 	}
-	cliPrivRaw, err := ValidateWGKey(p.ClientPrivateKey)
+	cliPrivRaw, err := ValidateX25519Key(p.ClientPrivateKey)
 	if err != nil {
 		return ClientProfile{}, fmt.Errorf("client private key: %w", err)
 	}
@@ -144,7 +127,7 @@ func (p ClientProfile) Normalized() (ClientProfile, error) {
 	}, nil
 }
 
-// FormatLink serializes a ClientProfile into a wdtt:// URI.
+// FormatLink serializes a ClientProfile into a cake:// URI.
 func FormatLink(p ClientProfile) (string, error) {
 	norm, err := p.Normalized()
 	if err != nil {
@@ -158,7 +141,7 @@ func FormatLink(p ClientProfile) (string, error) {
 	q.Set("mtu", strconv.Itoa(norm.MTU))
 
 	u := &url.URL{
-		Scheme:   "wdtt",
+		Scheme:   "cake",
 		User:     url.User(norm.ObfsKey),
 		Host:     net.JoinHostPort(norm.Host, strconv.Itoa(norm.Port)),
 		RawQuery: q.Encode(),
@@ -167,41 +150,40 @@ func FormatLink(p ClientProfile) (string, error) {
 	return u.String(), nil
 }
 
-// ParseLink parses and validates a wdtt:// URI into a canonical ClientProfile.
+// ParseLink parses and validates a cake:// URI into a canonical ClientProfile.
 func ParseLink(raw string) (ClientProfile, error) {
 	clean := strings.TrimSpace(raw)
 	if clean == "" {
-		return ClientProfile{}, errors.New("empty wdtt link")
+		return ClientProfile{}, errors.New("empty cake link")
 	}
 	u, err := url.Parse(clean)
 	if err != nil {
-		return ClientProfile{}, fmt.Errorf("parse wdtt link: %w", err)
+		return ClientProfile{}, fmt.Errorf("parse cake link: %w", err)
 	}
-	if !strings.EqualFold(u.Scheme, "wdtt") {
-		return ClientProfile{}, errors.New("unsupported link scheme: expected wdtt://")
+	if !strings.EqualFold(u.Scheme, "cake") {
+		return ClientProfile{}, errors.New("unsupported link scheme: expected cake://")
 	}
 	if u.User == nil || u.User.Username() == "" {
-		return ClientProfile{}, errors.New("missing obfs key in wdtt link")
+		return ClientProfile{}, errors.New("missing obfs key in cake link")
 	}
-	host := u.Hostname()
-	portText := u.Port()
+	host, portText := u.Hostname(), u.Port()
 	if host == "" || portText == "" {
-		return ClientProfile{}, errors.New("wdtt link must include host:port")
+		return ClientProfile{}, errors.New("cake link must include host:port")
 	}
 	port, err := strconv.Atoi(portText)
 	if err != nil {
-		return ClientProfile{}, errors.New("invalid port in wdtt link")
+		return ClientProfile{}, errors.New("invalid port in cake link")
 	}
 	q := u.Query()
 	mtu := 0
 	if mtuStr := strings.TrimSpace(q.Get("mtu")); mtuStr != "" {
 		parsedMTU, err := strconv.Atoi(mtuStr)
 		if err != nil {
-			return ClientProfile{}, errors.New("invalid mtu in wdtt link")
+			return ClientProfile{}, errors.New("invalid mtu in cake link")
 		}
 		mtu = parsedMTU
 	}
-	profile := ClientProfile{
+	return ClientProfile{
 		Host:             host,
 		Port:             port,
 		ObfsKey:          u.User.Username(),
@@ -211,45 +193,5 @@ func ParseLink(raw string) (ClientProfile, error) {
 		DNS:              q.Get("dns"),
 		MTU:              mtu,
 		Name:             u.Fragment,
-	}
-	return profile.Normalized()
-}
-
-// BuildWireGuardConfig renders a standard WireGuard configuration pointing at the local client UDP relay.
-func BuildWireGuardConfig(p ClientProfile, localPort string) string {
-	dns := strings.TrimSpace(p.DNS)
-	if dns == "" {
-		dns = DefaultDNS
-	}
-	mtu := p.MTU
-	if mtu == 0 {
-		mtu = DefaultMTU
-	}
-	addr, err := NormalizeClientAddress(p.Address)
-	if err != nil {
-		addr = strings.TrimSpace(p.Address)
-	}
-	port := strings.TrimSpace(localPort)
-	if port == "" {
-		port = "9000"
-	}
-	return fmt.Sprintf(`[Interface]
-PrivateKey = %s
-Address = %s
-DNS = %s
-MTU = %d
-
-[Peer]
-PublicKey = %s
-AllowedIPs = 0.0.0.0/0
-Endpoint = 127.0.0.1:%s
-PersistentKeepalive = %d`,
-		strings.TrimSpace(p.ClientPrivateKey),
-		addr,
-		dns,
-		mtu,
-		strings.TrimSpace(p.ServerPublicKey),
-		port,
-		DefaultKeepalive,
-	)
+	}.Normalized()
 }
